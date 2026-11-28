@@ -7,6 +7,7 @@ const cloudscraper = require("cloudscraper");
 const cors = require("cors");
 
 const app = express();
+app.disable("x-powered-by");
 const PORT = process.env.PORT || 3012;
 
 app.use(
