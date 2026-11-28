@@ -39,7 +39,8 @@ let metadataCache = { expires: 0, data: null, pending: null };
 const SHIELD_SECRET = "r0sy_sh1eld_9472_k9x";
 const PATCH_SECRETS = ["r0sy_v2_k7p9_3418_q4x", "r0sy_p4tch_8831_m7z"];
 const SHIELD_MOD = 89;
-const SHIELD_MIN_V = 1760000000;
+const SHIELD_MIN_V = 1795000000;
+const PATCH_MIN_V = 1795500000;
 const ROSY_IMG_RE = /uploads\/manga-images\/(\d+)\/([^/?#]+)\/([^/?#]+)/i;
 const PATCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const PATCH_CACHE_MAX = 20;
@@ -186,6 +187,26 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
       });
       const m = typeof data === "string" ? data.match(/window\.__rsP\s*=\s*"([^"]+)"/) : null;
       const pmap = m ? decryptPatchBlob(m[1], seriesId, chapterNum) : null;
+
+      // Chapter baru memecah patch jadi dua file: patches.js (__rsP) untuk paruh
+      // pertama dan patches2.js (__rsP2) untuk paruh kedua (daftar file di __p2).
+      if (pmap && Array.isArray(pmap.__p2) && pmap.__p2.length > 0) {
+        delete pmap.__p2;
+        try {
+          const patch2Url = `https://img.rosyscans.id/uploads/manga-images/${seriesId}/${chapterNum}/patches2.js?v=${v}`;
+          const res2 = await axios.get(patch2Url, {
+            headers: headers(`${BASE}/`),
+            responseType: "text",
+            timeout: 15000,
+          });
+          const m2 = typeof res2.data === "string" ? res2.data.match(/window\.__rsP2\s*=\s*"([^"]+)"/) : null;
+          const pmap2 = m2 ? decryptPatchBlob(m2[1], seriesId, chapterNum) : null;
+          if (pmap2) Object.assign(pmap, pmap2);
+        } catch (err2) {
+          console.warn(`[Josei Patch2 Warning] ${key}: ${err2.message}`);
+        }
+      }
+
       if (patchMapCache.size >= PATCH_CACHE_MAX) {
         const oldest = patchMapCache.keys().next().value;
         if (oldest) patchMapCache.delete(oldest);
@@ -206,7 +227,7 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
 
 async function applyRosyPatches(imageUrl, rawBuf, rawContentType) {
   const meta = parseRosyImageMeta(imageUrl);
-  if (!meta || meta.v < SHIELD_MIN_V) return { buffer: rawBuf, contentType: rawContentType };
+  if (!meta || meta.v < PATCH_MIN_V) return { buffer: rawBuf, contentType: rawContentType };
   const rem = meta.v % SHIELD_MOD;
   if (rem !== 79 && rem !== 83) return { buffer: rawBuf, contentType: rawContentType };
 
@@ -345,7 +366,7 @@ function baseUrl(req) {
 function proxyImage(value, req) {
   const url = normalizeImage(value);
   if (!url) return "";
-  const extra = ROSY_IMG_RE.test(url) ? "&wm=1" : "";
+  const extra = ROSY_IMG_RE.test(url) ? "&wm=2" : "";
   return `${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`;
 }
 
@@ -634,7 +655,7 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
       const imageUrl = normalizeImage(req.query.url);
       const parsed = new URL(imageUrl);
       if (parsed.protocol !== "https:" || !isAllowedImageUrl(parsed)) return res.status(400).send("URL gambar Josei tidak valid");
-      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm0` : imageUrl;
+      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm2` : imageUrl;
       const cached = getImageCache(cacheKey);
       if (cached) {
         return res.set('Content-Type', cached.contentType).set('Cache-Control', 'public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800').send(cached.buffer);
