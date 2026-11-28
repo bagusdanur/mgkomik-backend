@@ -178,10 +178,17 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
   if (patchMapInflight.has(key)) return patchMapInflight.get(key);
 
   const job = (async () => {
+    const patchHeaders = {
+      ...headers(`${BASE}/`),
+      Accept: "*/*",
+      "Sec-Fetch-Dest": "script",
+      "Sec-Fetch-Mode": "no-cors",
+      "Sec-Fetch-Site": "cross-site",
+    };
     try {
       const patchUrl = `https://img.rosyscans.id/uploads/manga-images/${seriesId}/${chapterNum}/patches.js?v=${v}`;
       const { data } = await axios.get(patchUrl, {
-        headers: headers(`${BASE}/`),
+        headers: patchHeaders,
         responseType: "text",
         timeout: 15000,
       });
@@ -195,7 +202,7 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
         try {
           const patch2Url = `https://img.rosyscans.id/uploads/manga-images/${seriesId}/${chapterNum}/patches2.js?v=${v}`;
           const res2 = await axios.get(patch2Url, {
-            headers: headers(`${BASE}/`),
+            headers: patchHeaders,
             responseType: "text",
             timeout: 15000,
           });
@@ -366,7 +373,7 @@ function baseUrl(req) {
 function proxyImage(value, req) {
   const url = normalizeImage(value);
   if (!url) return "";
-  const extra = ROSY_IMG_RE.test(url) ? "&wm=2" : "";
+  const extra = ROSY_IMG_RE.test(url) ? "&wm=3" : "";
   return `${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`;
 }
 
@@ -655,7 +662,7 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
       const imageUrl = normalizeImage(req.query.url);
       const parsed = new URL(imageUrl);
       if (parsed.protocol !== "https:" || !isAllowedImageUrl(parsed)) return res.status(400).send("URL gambar Josei tidak valid");
-      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm2` : imageUrl;
+      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm3` : imageUrl;
       const cached = getImageCache(cacheKey);
       if (cached) {
         return res.set('Content-Type', cached.contentType).set('Cache-Control', 'public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800').send(cached.buffer);
