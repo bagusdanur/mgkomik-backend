@@ -10,6 +10,7 @@ sharp.concurrency(2);
 
 const BASE = "https://rosyscans.com";
 const PROXY_URL = process.env.JOSEI_PROXY_URL || "https://proxy.kopipaitboskuh.workers.dev/?url=";
+const PROXY_ALT_URL = process.env.JOSEI_PROXY_ALT_URL || "https://proxy.akunncoc992.workers.dev/?url=";
 const IMAGE_HOSTS = new Set([
   "rosyscans.id",
   "www.rosyscans.id",
@@ -46,6 +47,10 @@ const PATCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const PATCH_CACHE_MAX = 20;
 const patchMapCache = new Map();
 const patchMapInflight = new Map();
+const ROSY_WASM_BYTES = Buffer.from(
+  "AGFzbQEAAAABKgVgBH9/f38AYAAAYAZ/f39/f38AYAZ/f39/f38Bf2AIf39/f39/f38BfwMGBQABAgMEBQUBASCAAgcaAwZtZW1vcnkCAAVwcm9vZgADBWNyeXB0AAQKyQYFeAEEfyAAKAIAIQQgASgCACEFIAIoAgAhBiADKAIAIQcgBCAFaiIEIAdzQRB3IQcgBiAHaiIGIAVzQQx3IQUgBCAFaiIEIAdzQQh3IQcgBiAHaiIGIAVzQQd3IQUgACAENgIAIAEgBTYCACACIAY2AgAgAyAHNgIAC/IBAQF/QQAhAAJAA0AgAEHAAE8NAUGAASAAakHAACAAaigCADYCACAAQQRqIQAMAAsLQQAhAAJAA0AgAEEKTw0BQYABQZABQaABQbABEABBhAFBlAFBpAFBtAEQAEGIAUGYAUGoAUG4ARAAQYwBQZwBQawBQbwBEABBgAFBlAFBqAFBvAEQAEGEAUGYAUGsAUGwARAAQYgBQZwBQaABQbQBEABBjAFBkAFBpAFBuAEQACAAQQFqIQAMAAsLQQAhAAJAA0AgAEHAAE8NAUHAASAAakGAASAAaigCAEHAACAAaigCAGo2AgAgAEEEaiEADAALCwuKAgEFf0HAAEHl8MGLBjYCAEHEAEHuyIGZAzYCAEHIAEGy2ojLBzYCAEHMAEH0yoHZBjYCAEHFu/KIeCEHQbnz3fF5IQhB65Svr3ghCUEAIQYCQANAIAYgAU8NASAAIAZqLQAAIQogByAKc0GTg4AIbCEHIAggCiAGanNBBXdBrdbTvgJsIQggCSAKaiAHakEHdyAIcyEJIAZBAWohBgwACwtBACEGAkADQCAGQQhPDQFB0AAgBkEEbGogBkEEbCgCACACIAZBA2p3cyADIAZBB2p3cyAEIAZBC2p3czYCACAGQQFqIQYMAAsLQfAAIAU2AgBB9AAgBzYCAEH4ACAINgIAQfwAIAk2AgALRQEBfyAAIAEgAiADIARBxqDNkgUQAhABQQAhBgJAA0AgBkEQTw0BIAUgBmpBwAEgBmotAAA6AAAgBkEBaiEGDAALC0EQC4cBAQN/QQEgB0GAgARsaiEKIAIgAyAEIAUgBiAKEAJBACEIAkADQCAIIAFPDQFB8AAgCjYCABABIApBAWohCkEAIQkCQANAIAlBwABPDQEgCCABTw0BIAAgCGogACAIai0AAEHAASAJai0AAHM6AAAgCEEBaiEIIAlBAWohCQwACwsMAAsLIAELCyYBAEEACyAgvuDjdUbKlXLloPwXkP2gUpe1xSimEdxRgZPza7hP9g==",
+  "base64"
+);
 
 function fnv1a32(str) {
   let h = 0x811c9dc5 >>> 0;
@@ -171,6 +176,80 @@ function decryptPatchBlob(b64, seriesId, chapterNum) {
   return null;
 }
 
+async function fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum) {
+  const hdrs = {
+    ...headers(`${BASE}/`),
+    Origin: BASE,
+    Accept: "*/*",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+  };
+  const wrap = (u) => (proxyBase ? `${proxyBase}${encodeURIComponent(u)}` : u);
+  const { instance } = await WebAssembly.instantiate(ROSY_WASM_BYTES);
+  const wasm = instance.exports;
+
+  const hsUrl = `https://img.rosyscans.id/p.php?m=k&id=${encodeURIComponent(seriesId)}&ch=${encodeURIComponent(chapterNum)}&_=${Date.now()}`;
+  const hsRes = await axios.get(wrap(hsUrl), { headers: hdrs, timeout: 15000 });
+  const hs = hsRes.data;
+  if (!hs || typeof hs !== "object" || !hs.n || !hs.s) {
+    throw new Error("Handshake p.php tidak valid");
+  }
+
+  async function fetchPart(part) {
+    const nBytes = Buffer.from(hs.n, "hex");
+    const idH = fnv1a32(String(seriesId)) | 0;
+    const chH = fnv1a32(String(chapterNum)) | 0;
+    const exp = hs.e | 0;
+    const mem = new Uint8Array(wasm.memory.buffer);
+    mem.set(nBytes, 256);
+    const plen = wasm.proof(256, nBytes.length, idH, chH, exp, 320);
+    const tHex = Buffer.from(mem.subarray(320, 320 + plen)).toString("hex");
+    const dUrl =
+      `https://img.rosyscans.id/p.php?m=d&id=${encodeURIComponent(seriesId)}` +
+      `&ch=${encodeURIComponent(chapterNum)}&p=${part}` +
+      `&n=${encodeURIComponent(hs.n)}&e=${exp}&s=${encodeURIComponent(hs.s)}` +
+      `&t=${tHex}&w=${hs.w | 0}`;
+
+    const r = await axios.get(wrap(dUrl), {
+      headers: hdrs,
+      responseType: "arraybuffer",
+      timeout: 20000,
+      validateStatus: (s) => s >= 200 && s < 500,
+    });
+    if (r.status === 204 || r.status === 404) return null;
+    if (r.status !== 200) throw new Error(`p.php part ${part} HTTP ${r.status}`);
+
+    // Jika IP ditandai sebagai scraper, server mengirim cookie racun _ga_cdn2=1
+    // bersama patch palsu berisi watermark. Tolak agar otomatis pindah proxy.
+    const setCookies = r.headers["set-cookie"];
+    if (Array.isArray(setCookies) && setCookies.some((c) => /_ga_cdn2=/i.test(c))) {
+      throw new Error("Honeypot cookie _ga_cdn2 terdeteksi");
+    }
+
+    const cipher = new Uint8Array(r.data);
+    const needed = 1024 + cipher.length;
+    if (wasm.memory.buffer.byteLength < needed) {
+      wasm.memory.grow(Math.ceil((needed - wasm.memory.buffer.byteLength) / 65536));
+    }
+    const m2 = new Uint8Array(wasm.memory.buffer);
+    m2.set(nBytes, 256);
+    m2.set(cipher, 1024);
+    wasm.crypt(1024, cipher.length, 256, nBytes.length, idH, chH, exp, part);
+    const b64 = Buffer.from(m2.subarray(1024, 1024 + cipher.length)).toString("utf8").trim();
+    return decryptPatchBlob(b64, seriesId, chapterNum);
+  }
+
+  const p1 = await fetchPart(1);
+  if (!p1) return null;
+  if (Array.isArray(p1.__p2) && p1.__p2.length > 0) {
+    delete p1.__p2;
+    const p2 = await fetchPart(2);
+    if (p2) Object.assign(p1, p2);
+  }
+  return p1;
+}
+
 async function getRosyPatchMap(seriesId, chapterNum, v) {
   const key = `${seriesId}/${chapterNum}?v=${v}`;
   const cached = patchMapCache.get(key);
@@ -178,54 +257,26 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
   if (patchMapInflight.has(key)) return patchMapInflight.get(key);
 
   const job = (async () => {
-    const patchHeaders = {
-      ...headers(`${BASE}/`),
-      Accept: "*/*",
-      "Sec-Fetch-Dest": "script",
-      "Sec-Fetch-Mode": "no-cors",
-      "Sec-Fetch-Site": "cross-site",
-    };
-    try {
-      const patchUrl = `https://img.rosyscans.id/uploads/manga-images/${seriesId}/${chapterNum}/patches.js?v=${v}`;
-      const { data } = await axios.get(patchUrl, {
-        headers: patchHeaders,
-        responseType: "text",
-        timeout: 15000,
-      });
-      const m = typeof data === "string" ? data.match(/window\.__rsP\s*=\s*"([^"]+)"/) : null;
-      const pmap = m ? decryptPatchBlob(m[1], seriesId, chapterNum) : null;
-
-      // Chapter baru memecah patch jadi dua file: patches.js (__rsP) untuk paruh
-      // pertama dan patches2.js (__rsP2) untuk paruh kedua (daftar file di __p2).
-      if (pmap && Array.isArray(pmap.__p2) && pmap.__p2.length > 0) {
-        delete pmap.__p2;
-        try {
-          const patch2Url = `https://img.rosyscans.id/uploads/manga-images/${seriesId}/${chapterNum}/patches2.js?v=${v}`;
-          const res2 = await axios.get(patch2Url, {
-            headers: patchHeaders,
-            responseType: "text",
-            timeout: 15000,
-          });
-          const m2 = typeof res2.data === "string" ? res2.data.match(/window\.__rsP2\s*=\s*"([^"]+)"/) : null;
-          const pmap2 = m2 ? decryptPatchBlob(m2[1], seriesId, chapterNum) : null;
-          if (pmap2) Object.assign(pmap, pmap2);
-        } catch (err2) {
-          console.warn(`[Josei Patch2 Warning] ${key}: ${err2.message}`);
-        }
+    // Urutan: Worker alt -> Worker utama -> direct (IP VPS pernah di-flag honeypot).
+    const transports = [PROXY_ALT_URL, PROXY_URL, ""];
+    let pmap = null;
+    for (const proxyBase of transports) {
+      try {
+        pmap = await fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum);
+        if (pmap) break;
+      } catch (error) {
+        console.warn(`[Josei Patch Warning] ${key} (${proxyBase ? "worker" : "direct"}): ${error.message}`);
       }
-
+    }
+    if (pmap) {
       if (patchMapCache.size >= PATCH_CACHE_MAX) {
         const oldest = patchMapCache.keys().next().value;
         if (oldest) patchMapCache.delete(oldest);
       }
       patchMapCache.set(key, { data: pmap, expires: Date.now() + PATCH_CACHE_TTL_MS });
-      return pmap;
-    } catch (error) {
-      console.warn(`[Josei Patch Warning] ${key}: ${error.message}`);
-      return null;
-    } finally {
-      patchMapInflight.delete(key);
     }
+    patchMapInflight.delete(key);
+    return pmap;
   })();
 
   patchMapInflight.set(key, job);
@@ -373,7 +424,7 @@ function baseUrl(req) {
 function proxyImage(value, req) {
   const url = normalizeImage(value);
   if (!url) return "";
-  const extra = ROSY_IMG_RE.test(url) ? "&wm=3" : "";
+  const extra = ROSY_IMG_RE.test(url) ? "&wm=4" : "";
   return `${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`;
 }
 
@@ -662,7 +713,7 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
       const imageUrl = normalizeImage(req.query.url);
       const parsed = new URL(imageUrl);
       if (parsed.protocol !== "https:" || !isAllowedImageUrl(parsed)) return res.status(400).send("URL gambar Josei tidak valid");
-      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm3` : imageUrl;
+      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm4` : imageUrl;
       const cached = getImageCache(cacheKey);
       if (cached) {
         return res.set('Content-Type', cached.contentType).set('Cache-Control', 'public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800').send(cached.buffer);
