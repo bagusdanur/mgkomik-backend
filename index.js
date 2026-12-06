@@ -5827,54 +5827,38 @@ app.get("/meionovels/search", async (req, res) => {
 
   try {
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const body = new URLSearchParams({
-        action: "wp-manga-search-manga",
-        title: q,
-      }).toString();
-
-      const { data } = await axios.post(
-        `${MEIO_BASE_URL}/wp-admin/admin-ajax.php`,
-        body,
-        {
-          headers: {
-            ...MEIO_HEADERS,
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-          },
-          timeout: 15000,
-        }
-      );
-
-      const payload = typeof data === "string" ? JSON.parse(data) : data;
-      const items = Array.isArray(payload?.data) ? payload.data : [];
-
+      // Endpoint WordPress lama (admin-ajax.php) sudah 404 sejak situs pindah
+      // ke app baru. Cari lewat halaman /search yang masih hidup, dan parsing
+      // HTML-nya sekaligus memberi cover — tidak perlu fetch detail per novel.
+      const html = await meioFetch(`${MEIO_BASE_URL}/search?q=${encodeURIComponent(q)}`);
+      const $ = cheerio.load(html);
       const results = [];
-      for (const item of items) {
-        const link = String(item?.url || "");
-        if (!item?.title || !link) continue;
+      const seen = new Set();
 
-        // URL sumber selalu berbentuk https://meionovels.com/novel/<slug>/
+      $('article a[href*="/novel/"]').each((_, el) => {
+        const anchor = $(el);
+        const link = String(anchor.attr("href") || "");
         const part = link.split("/novel/")[1];
-        if (!part) continue;
+        if (!part) return;
         const slug = part.replace(/\/+$/, "");
-        if (!slug) continue;
+        if (!slug || seen.has(slug)) return;
 
+        const image = anchor.find("img").first();
+        const title = String(image.attr("alt") || "")
+          .replace(/^Cover\s+/i, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!title) return;
+
+        seen.add(slug);
         results.push({
           source: "meionovels",
-          title: String(item.title),
+          title,
           slug,
-          detail_link: link,
+          detail_link: `https://meionovels.com/novel/${slug}/`,
+          image: String(image.attr("src") || "").trim(),
         });
-      }
-
-      // Endpoint pencarian sumbernya tidak mengirim cover, jadi ambil dari
-      // halaman detail tiap hasil — paralel, kegagalan satu novel diabaikan.
-      // Hasil akhir masuk cache, jadi biaya fetch ini dibayar sekali per query.
-      await Promise.all(
-        results.map(async (r) => {
-          r.image = await fetchMeionovelsCover(r.detail_link);
-        })
-      );
+      });
 
       return { success: true, total: results.length, data: results };
     });
