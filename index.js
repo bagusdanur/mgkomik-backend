@@ -2784,36 +2784,233 @@ function parseSekteFilters($) {
   };
 }
 
+async function sekteApiFetch(apiPath) {
+  const targetUrl = sekteUrl(apiPath);
+  const headers = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+    Referer: `${SEKTE_BASE_URL}/`,
+    Origin: SEKTE_BASE_URL,
+  };
+
+  const candidates = [
+    { label: "direct", url: targetUrl },
+    { label: "worker", url: `${SEKTE_PROXY_URL}${encodeURIComponent(targetUrl)}` },
+    { label: "worker-alt", url: `${SEKTE_PROXY_ALT_URL}${encodeURIComponent(targetUrl)}` },
+  ];
+
+  let lastError = null;
+  for (const candidate of candidates) {
+    try {
+      const { data } = await axios.get(candidate.url, {
+        headers,
+        timeout: 9000,
+        responseType: "text",
+        transformResponse: [(raw) => raw],
+      });
+      // Situs Sekte sekarang SPA: endpoint tidak dikenal membalas HTML, bukan JSON.
+      // JSON.parse gagal -> otomatis coba kandidat berikutnya (worker).
+      const payload = typeof data === "string" ? JSON.parse(data) : data;
+      if (payload && typeof payload === "object") return payload;
+      lastError = new Error(`Sekte ${candidate.label} bukan JSON`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError || new Error("Sekte API gagal");
+}
+
+function sekteCoverUrl(value) {
+  const cover = String(value || "").trim();
+  if (!cover) return "";
+  if (/^https?:\/\//i.test(cover)) return cover;
+  return `${SEKTE_BASE_URL}${cover.startsWith("/") ? "" : "/"}${cover}`;
+}
+
+const SEKTE_MONTHS = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+
+function sekteFormatDate(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  const parsed = new Date(text);
+  if (Number.isNaN(parsed.getTime())) return text;
+  return `${parsed.getDate()} ${SEKTE_MONTHS[parsed.getMonth()]} ${parsed.getFullYear()}`;
+}
+
+function sekteSeriesSlug(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const path = new URL(value).pathname;
+      const afterManga = path.split("/manga/")[1] || path;
+      return afterManga.split("/").filter(Boolean).pop() || "";
+    } catch {
+      return "";
+    }
+  }
+  return (
+    value
+      .split("?")[0]
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/^manga\//, "")
+      .split("/")
+      .filter(Boolean)
+      .pop() || ""
+  );
+}
+
+function sekteChapterTarget(raw) {
+  const value = String(raw || "").trim();
+  let cleaned = value;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      cleaned = new URL(value).pathname;
+    } catch {
+      cleaned = value;
+    }
+  }
+  const segments = cleaned.split("?")[0].split("/").filter(Boolean);
+  if (segments.length >= 2) {
+    return {
+      seriesSlug: segments[segments.length - 2],
+      chapterPart: segments[segments.length - 1],
+    };
+  }
+  const single = segments[0] || cleaned;
+  const match = single.match(/^(.*)-chapter-([0-9]+(?:\.[0-9]+)?)(?:-|$)/i);
+  if (match) {
+    return { seriesSlug: match[1], chapterPart: `chapter-${match[2]}` };
+  }
+  return { seriesSlug: "", chapterPart: single };
+}
+
+function sekteMapListItem(item = {}) {
+  const slug = String(item.slug || "");
+  const latest = Array.isArray(item.latest_chapters) && item.latest_chapters.length
+    ? item.latest_chapters[0]
+    : null;
+  const chapterNumber = latest && latest.chapter_number != null ? String(latest.chapter_number) : "";
+  const chapterTitle =
+    (latest && String(latest.title || "").trim()) ||
+    (chapterNumber ? `Chapter ${chapterNumber}` : "");
+  const chapterSlug = latest && latest.slug ? String(latest.slug) : "";
+  const rating = item.rating != null && item.rating !== "" ? String(item.rating) : "";
+  const numericRating = Number.parseFloat(rating);
+
+  return {
+    source: "sektedoujin",
+    title: String(item.title || "").trim(),
+    slug,
+    image: sekteCoverUrl(item.cover_image),
+    detail_link: sekteUrl(`/manga/${slug}/`),
+    description: "",
+    type_genre: String(item.type || ""),
+    genres: String(item.genres || "")
+      .split(",")
+      .map((genre) => genre.trim())
+      .filter(Boolean),
+    info: String(item.status || ""),
+    update: chapterTitle,
+    chapter_terbaru: chapterTitle,
+    chapter_slug: chapterSlug,
+    chapter_link: chapterSlug ? sekteUrl(`/${chapterSlug}/`) : "",
+    status: String(item.status || ""),
+    score: rating,
+    rating,
+    rating_percent: Number.isFinite(numericRating)
+      ? `${Math.max(0, Math.min(100, Math.round((numericRating / 10) * 100)))}%`
+      : "",
+    is_colored: false,
+    is_hot: false,
+    total_chapters: item.total_chapters ?? null,
+    latest_release: item.latest_chapter_at || item.updated_at || "",
+  };
+}
+
+function sekteMapChapter(chapter = {}) {
+  const number = chapter.chapter_number != null ? String(chapter.chapter_number) : "";
+  const slug = chapter.slug ? String(chapter.slug) : "";
+  return {
+    title: String(chapter.title || "").trim() || (number ? `Chapter ${number}` : ""),
+    chapter: number,
+    slug,
+    link: slug ? sekteUrl(`/${slug}/`) : "",
+    date: sekteFormatDate(chapter.published_at),
+    is_new: false,
+    download_link: chapter.has_download ? sekteUrl(`/api/dl/${encodeURIComponent(slug)}`) : "",
+  };
+}
+
 async function scrapeSekteFilters() {
-  const html = await sekteFetch("/manga/");
-  return parseSekteFilters(cheerio.load(html));
+  try {
+    const payload = await sekteApiFetch("/api/bootstrap");
+    const genreSource = Array.isArray(payload.genres) ? payload.genres : [];
+    const genre = genreSource
+      .map((entry) => (typeof entry === "string" ? entry : entry && entry.name))
+      .filter(Boolean)
+      .map((name) => String(name).trim())
+      .filter((name, index, list) => name && list.indexOf(name) === index)
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => ({ value: name, label: name }));
+
+    return {
+      tipe: [
+        { value: "", label: "Tipe" },
+        { value: "Manhwa", label: "Manhwa" },
+        { value: "Manga", label: "Manga" },
+        { value: "Manhua", label: "Manhua" },
+        { value: "Doujinshi", label: "Doujinshi" },
+      ],
+      status: [
+        { value: "", label: "Status" },
+        { value: "Ongoing", label: "Ongoing" },
+        { value: "Completed", label: "Completed" },
+        { value: "Hiatus", label: "Hiatus" },
+      ],
+      genre: [{ value: "", label: "Genre" }, ...genre],
+      genre2: [{ value: "", label: "Genre 2" }, ...genre],
+    };
+  } catch (err) {
+    console.error("Sekte filters error:", err.message);
+    return {
+      tipe: [{ value: "", label: "Tipe" }],
+      status: [{ value: "", label: "Status" }],
+      genre: [{ value: "", label: "Genre" }],
+      genre2: [{ value: "", label: "Genre 2" }],
+    };
+  }
 }
 
 async function scrapeSekteTerbaru({ page = 1, orderby = "update", tipe = "", genre = "", genre2 = "", status = "" } = {}) {
   try {
     const params = new URLSearchParams();
-    params.set("order", !orderby || orderby === "modified" ? "update" : orderby);
-    if (tipe) params.append("type[]", tipe);
-    if (status) params.append("status[]", status);
-    [genre, genre2].filter(Boolean).forEach((value) => params.append("genre[]", value));
-    if (page > 1) params.set("page", String(page));
-    const latestPath = `/manga/?${params.toString()}`;
-    const html = await sekteFetch(latestPath);
-    const $ = cheerio.load(html);
-    const results = parseSekteListItems($);
+    params.set("page", String(Math.max(1, Number(page) || 1)));
+    params.set("limit", "24");
+    if (orderby && orderby !== "update" && orderby !== "modified") {
+      params.set("order", orderby);
+    }
+    if (tipe) params.set("type", tipe);
+    if (status) params.set("status", status);
+    // API hanya menerima satu genre; genre gabungan dibalas 0 item.
+    const selectedGenre = [genre, genre2].filter(Boolean)[0];
+    if (selectedGenre) params.set("genre", selectedGenre);
 
-    const pages = [];
-    $(".pagination a, .hpage a, .pagenav a").each((_, el) => {
-      const pageNumber = parseInt($(el).text().trim(), 10);
-      if (!Number.isNaN(pageNumber)) pages.push(pageNumber);
-    });
-    const hasNextPage = $(".hpage a.r, .pagination a.next").length > 0;
+    const payload = await sekteApiFetch(`/api/latest?${params.toString()}`);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const results = items
+      .map(sekteMapListItem)
+      .filter((item) => item.title && item.slug);
 
+    const totalPages = Number(payload.totalPages);
     return {
       success: true,
       source: "sektedoujin.cc",
-      page,
-      totalPages: pages.length ? Math.max(...pages) : hasNextPage ? page + 1 : page,
+      page: Number(payload.page) || page,
+      totalPages: Number.isFinite(totalPages) && totalPages > 0 ? totalPages : page,
       total: results.length,
       data: results,
     };
@@ -2833,38 +3030,30 @@ async function scrapeSekteTerbaru({ page = 1, orderby = "update", tipe = "", gen
 
 async function scrapeSekteSearch(query, page = 1) {
   try {
-    const searchPath =
-      page === 1
-        ? `/?s=${encodeURIComponent(query)}`
-        : `/?s=${encodeURIComponent(query)}&page=${page}`;
-    const html = await sekteFetch(searchPath);
-    const $ = cheerio.load(html);
-    const results = parseSekteListItems($).map((item) => ({
-      source: item.source,
-      title: item.title,
-      image: item.image,
-      detail_link: item.detail_link,
-      update: item.update,
-      slug: item.slug,
-      type_genre: item.type_genre,
-      status: item.status,
-      score: item.score,
-      genres: item.genres,
-    }));
-
-    const pages = [];
-    $(".pagination a, .hpage a, .pagenav a").each((_, el) => {
-      const pageNumber = parseInt($(el).text().trim(), 10);
-      if (!Number.isNaN(pageNumber)) pages.push(pageNumber);
-    });
-    const hasNextPage = $(".hpage a.r, .pagination a.next").length > 0;
+    const payload = await sekteApiFetch(`/api/search?q=${encodeURIComponent(query)}`);
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const results = items
+      .map(sekteMapListItem)
+      .filter((item) => item.title && item.slug)
+      .map((item) => ({
+        source: item.source,
+        title: item.title,
+        image: item.image,
+        detail_link: item.detail_link,
+        update: item.update,
+        slug: item.slug,
+        type_genre: item.type_genre,
+        status: item.status,
+        score: item.score,
+        genres: item.genres,
+      }));
 
     return {
       success: true,
       total: results.length,
       query,
-      page,
-      totalPages: pages.length ? Math.max(...pages) : hasNextPage ? page + 1 : page,
+      page: 1,
+      totalPages: 1,
       data: results,
     };
   } catch (err) {
@@ -2883,125 +3072,64 @@ async function scrapeSekteSearch(query, page = 1) {
 
 async function scrapeSekteDetail(slug) {
   try {
-    const detailPath = slug.startsWith("http") ? slug : `/manga/${slug.replace(/^\/+/, "")}/`;
-    const detailLink = sekteUrl(detailPath);
-    const html = await sekteFetch(detailPath);
-    const $ = cheerio.load(html);
-    const article = $("article.hentry").first();
-    const title =
-      article.find("#titlemove h1.entry-title").first().text().replace(/\s+/g, " ").trim() ||
-      article.find("h1.entry-title").first().text().replace(/\s+/g, " ").trim();
-    const image = sekteNormalizeImageUrl(
-      article.find(".thumb img").first().attr("data-src") ||
-      article.find(".thumb img").first().attr("src") ||
-      "",
-    );
-    const alternativeTitle = article
-      .find("#titlemove .alternative")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-    const info = {};
+    const seriesSlug = sekteSeriesSlug(slug);
+    if (!seriesSlug) throw new Error("Slug komik tidak valid");
 
-    article.find(".tsinfo .imptdt").each((_, el) => {
-      const row = $(el).clone();
-      row.find("i, a, span, time").remove();
-      const key = row.text().replace(/\s+/g, " ").trim();
-      const values = [
-        $(el).children("a").map((__, node) => $(node).text().replace(/\s+/g, " ").trim()).get(),
-        $(el).children("i").map((__, node) => $(node).text().replace(/\s+/g, " ").trim()).get(),
-        $(el).find(".author i").first().text().replace(/\s+/g, " ").trim(),
-        $(el).find(".ts-views-count").first().text().replace(/\s+/g, " ").trim(),
-      ]
-        .flat()
-        .filter(Boolean);
-      const value = [...new Set(values)].join(", ") ||
-        $(el).text().replace(/\s+/g, " ").replace(key, "").trim();
+    const payload = await sekteApiFetch(`/api/series/${encodeURIComponent(seriesSlug)}`);
+    const series = payload.series || {};
+    if (!series.slug) throw new Error("Komik tidak ditemukan");
 
-      if (key) info[key.toLowerCase().replace(/\s+/g, "_")] = value;
-    });
-
-    const genres = article
-      .find(".mgen a")
-      .map((_, el) => $(el).text().replace(/\s+/g, " ").trim())
-      .get()
-      .filter(Boolean);
-    const synopsis = article
-      .find(".info-desc .entry-content")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-    const score = article.find(".rating .num").first().text().replace(/\s+/g, " ").trim();
-    const ratingCount = article.find(".rating-prc meta[itemprop='ratingCount']").attr("content") || "";
-    const ratingStyle = article.find(".rating .rtb span").first().attr("style") || "";
-    const ratingPercent = ratingStyle.match(/width\s*:\s*([^;]+)/i)?.[1] || "";
-
-    const chapters = [];
-    article.find("#chapterlist li").each((_, el) => {
-      const chapter = $(el);
-      const chapterPath = chapter.find(".eph-num a").first().attr("href") || "";
-      const chapterTitle = chapter.find(".chapternum").first().text().replace(/\s+/g, " ").trim();
-      const date = chapter.find(".chapterdate").first().text().replace(/\s+/g, " ").trim();
-      const chapterNumber = String(chapter.attr("data-num") || "")
-        .replace(/\s+/g, " ")
-        .trim();
-      const downloadPath = chapter.find(".dt a.dload").first().attr("href") || "";
-
-      if (!chapterTitle && !chapterPath) return;
-
-      chapters.push({
-        title: chapterTitle,
-        chapter: chapterNumber,
-        slug: sektePathSlug(chapterPath),
-        link: sekteUrl(chapterPath),
-        date,
-        is_new: false,
-        download_link: downloadPath,
-      });
-    });
+    const detailLink = sekteUrl(`/manga/${series.slug}/`);
+    const chapters = (Array.isArray(payload.chapters) ? payload.chapters : [])
+      .map(sekteMapChapter)
+      .filter((chapter) => chapter.title || chapter.slug);
 
     const latestChapter = chapters[0] || null;
     const firstChapter = chapters[chapters.length - 1] || null;
-    chapters.reverse();
+    const orderedChapters = [...chapters].reverse();
 
     return {
       success: true,
       data: {
         source: "sektedoujin",
-        title,
-        slug: sekteMangaSlug(detailLink) || sekteDetailSlug(detailLink),
-        thumbnail: image,
-        image,
+        title: String(series.title || "").trim(),
+        slug: String(series.slug),
+        thumbnail: sekteCoverUrl(series.cover_image),
+        image: sekteCoverUrl(series.cover_image),
+        banner: sekteCoverUrl(series.banner_image),
         detail_link: detailLink,
-        alternative_title: alternativeTitle,
-        type: info.type || "",
-        type_genre: info.type || "",
-        status: info.status || "",
-        Pengarang: info.author || "",
+        alternative_title: String(series.alt_title || "").trim(),
+        type: String(series.type || ""),
+        type_genre: String(series.type || ""),
+        status: String(series.status || ""),
+        Pengarang: String(series.author || ""),
         Umur: "",
         Konsep: "",
-        series: title,
-        author: info.author || "",
-        artist: info.artist || "",
-        posted_by: info.posted_by || "",
-        posted_on: info.posted_on || "",
-        updated_on: info.updated_on || "",
-        views: info.views || "",
-        rating: score,
-        rating_count: ratingCount,
-        rating_percent: ratingPercent,
-        is_colored: article.find(".thumb .colored").length > 0,
-        genres,
-        synopsis,
-        warning: article.find(".alr").first().text().replace(/\s+/g, " ").trim(),
-        info: latestChapter?.date || info.updated_on || info.posted_on || "",
+        series: String(series.title || "").trim(),
+        author: String(series.author || ""),
+        artist: String(series.artist || ""),
+        posted_by: "",
+        posted_on: sekteFormatDate(series.created_at),
+        updated_on: sekteFormatDate(series.updated_at),
+        views: series.views != null ? String(series.views) : "",
+        rating: series.rating != null ? String(series.rating) : "",
+        rating_count: "",
+        rating_percent: series.rating != null
+          ? `${Math.max(0, Math.min(100, Math.round((Number(series.rating) / 10) * 100)))}%`
+          : "",
+        is_colored: false,
+        genres: String(series.genres || "")
+          .split(",")
+          .map((genre) => genre.trim())
+          .filter(Boolean),
+        synopsis: String(series.synopsis || "").trim(),
+        warning: "",
+        info: latestChapter?.date || sekteFormatDate(series.updated_at) || "",
         chapter_awal: firstChapter?.title || "",
         chapter_terbaru: latestChapter?.title || "",
-        total_chapter: chapters.length,
-        total_chapters: chapters.length,
-        chapters,
+        total_chapter: orderedChapters.length,
+        total_chapters: orderedChapters.length,
+        chapters: orderedChapters,
       },
     };
   } catch (err) {
@@ -3017,109 +3145,64 @@ async function scrapeSekteDetail(slug) {
 
 async function scrapeSekteChapter(slug) {
   try {
-    const chapterPath = slug.startsWith("http") ? slug : `/${slug.replace(/^\/+/, "")}/`;
-    const chapterLink = sekteUrl(chapterPath);
-    const html = await sekteFetch(chapterPath);
-    const $ = cheerio.load(html);
-    const article = $("article.hentry").first();
-    const readerData = parseSekteReaderData(html);
+    const target = sekteChapterTarget(slug);
+    if (!target.seriesSlug || !target.chapterPart) throw new Error("Slug chapter tidak valid");
 
-    const title = article
-      .find("h1.entry-title")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-    const seriesEl = article.find(".allc a[href*='/manga/']").first();
-    const seriesTitle = seriesEl.text().replace(/\s+/g, " ").trim();
-    const seriesLink = sekteUrl(seriesEl.attr("href") || "");
-    const mangaId = sekteDetailSlug(seriesLink);
-    const chapterSlug = sektePathSlug(chapterPath);
-    const date =
-      article.find("time.entry-date").first().text().replace(/\s+/g, " ").trim() ||
-      article.find("time.entry-date").first().attr("datetime") ||
-      "";
-    const description = article
-      .find(".chdesc")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-
-    const navTop = article.find(".chnav.ctop").first();
-    const prevAnchor = navTop.find(".ch-prev-btn").first();
-    const nextAnchor = navTop.find(".ch-next-btn").first();
-    const domPrevPath = prevAnchor.hasClass("disabled") ? "" : prevAnchor.attr("href") || "";
-    const domNextPath = nextAnchor.hasClass("disabled") ? "" : nextAnchor.attr("href") || "";
-    const prevPath = readerData.prevUrl || (domPrevPath.startsWith("#") ? "" : domPrevPath);
-    const nextPath = readerData.nextUrl || (domNextPath.startsWith("#") ? "" : domNextPath);
-    const downloadLink = sekteUrl(navTop.find(".dlx a").first().attr("href") || "");
+    const payload = await sekteApiFetch(
+      `/api/read/${encodeURIComponent(target.seriesSlug)}/${encodeURIComponent(target.chapterPart)}`,
+    );
+    const series = payload.series || {};
+    const chapter = payload.chapter || {};
+    if (!chapter.id && !chapter.title) throw new Error("Chapter tidak ditemukan");
 
     const imageSet = new Set();
-    article.find("#readerarea img").each((_, el) => {
-      const img = $(el);
-      [
-        img.attr("data-src"),
-        img.attr("data-lazy-src"),
-        img.attr("data-original"),
-        img.attr("src"),
-      ]
-        .map(sekteNormalizeImageUrl)
-        .filter(Boolean)
-        .forEach((image) => imageSet.add(image));
-    });
-
-    (readerData.sources || []).forEach((source) => {
-      (source.images || [])
-        .map(sekteNormalizeImageUrl)
-        .filter(Boolean)
-        .forEach((image) => imageSet.add(image));
-    });
-
+    (Array.isArray(chapter.images) ? chapter.images : [])
+      .map(sekteNormalizeImageUrl)
+      .filter(Boolean)
+      .forEach((image) => imageSet.add(image));
     const images = [...imageSet];
-    const totalPages =
-      (readerData.sources || []).reduce(
-        (max, source) => Math.max(max, Array.isArray(source.images) ? source.images.length : 0),
-        0,
-      ) ||
-      parseInt(
-        article
-          .find(".ts-select-paged option")
-          .last()
-          .text()
-          .split("/")
-          .pop(),
-        10,
-      ) ||
-      images.length;
+
+    const seriesSlug = String(series.slug || target.seriesSlug);
+    const seriesTitle = String(series.title || "").trim();
+    const seriesLink = sekteUrl(`/manga/${seriesSlug}/`);
+    const chapterNumber = chapter.chapter_number != null ? String(chapter.chapter_number) : "";
+    const chapterSlug = chapterNumber ? `${seriesSlug}-chapter-${chapterNumber}` : target.chapterPart;
+    const title = String(chapter.title || "").trim() || (chapterNumber ? `Chapter ${chapterNumber}` : chapterSlug);
+
+    const prevNumber = payload.prevChapter != null ? String(payload.prevChapter) : "";
+    const nextNumber = payload.nextChapter != null ? String(payload.nextChapter) : "";
+    const prevSlug = prevNumber ? `${seriesSlug}-chapter-${prevNumber}` : "";
+    const nextSlug = nextNumber ? `${seriesSlug}-chapter-${nextNumber}` : "";
 
     return {
       success: true,
       source: "sektedoujin",
-      mangaId,
+      mangaId: seriesSlug,
       chapterSlug,
       currentChapter: title,
       title,
       slug: chapterSlug,
-      chapter_id: (article.attr("id") || "").replace(/^post-/, ""),
-      total_pages: totalPages,
+      chapter_id: chapter.id != null ? String(chapter.id) : "",
+      total_pages: images.length,
       image_count: images.length,
       totalImages: images.length,
-      chapter_link: chapterLink,
+      chapter_link: sekteUrl(`/${chapterSlug}/`),
       series: {
         title: seriesTitle,
-        slug: mangaId,
+        slug: seriesSlug,
         link: seriesLink,
       },
-      date,
-      description,
-      prev: prevPath ? sektePathSlug(prevPath) : "",
-      prev_link: prevPath ? sekteUrl(prevPath) : "",
-      next: nextPath ? sektePathSlug(nextPath) : "",
-      next_link: nextPath ? sekteUrl(nextPath) : "",
-      back_to_detail: mangaId,
+      date: sekteFormatDate(chapter.published_at),
+      description: "",
+      prev: prevSlug,
+      prev_link: prevSlug ? sekteUrl(`/${prevSlug}/`) : "",
+      next: nextSlug,
+      next_link: nextSlug ? sekteUrl(`/${nextSlug}/`) : "",
+      back_to_detail: seriesSlug,
       detail_link: seriesLink,
-      download_link: downloadLink,
+      download_link: chapter.has_download
+        ? sekteUrl(`/api/dl/${encodeURIComponent(chapterSlug)}`)
+        : "",
       images,
     };
   } catch (err) {
