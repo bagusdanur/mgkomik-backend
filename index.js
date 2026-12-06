@@ -3770,64 +3770,47 @@ async function scrapeMangakuChapter(fullUrl) {
 
 
 async function scrapeMeionovelsList(page = 1) {
+  // Situs pindah ke app baru: /page/N sudah mati, daftar novel ada di
+  // /jelajahi?page=N. Kartu memakai <article> yang sama dengan hasil search.
   const url =
-    page === 1
-      ? `${MEIO_BASE_URL}/`
-      : `${MEIO_BASE_URL}/page/${page}/`;
+    page <= 1
+      ? `${MEIO_BASE_URL}/jelajahi`
+      : `${MEIO_BASE_URL}/jelajahi?page=${page}`;
 
   const data = await meioFetch(url);
   const $ = cheerio.load(data);
 
   const results = [];
+  const seen = new Set();
 
-  // helper slug
-  const getSlug = (link) => {
-    if (!link) return "";
-    const parts = link.split("/novel/");
-    return parts[1]?.replace(/\/$/, "") || "";
-  };
+  $("article a[href*='/novel/']").each((_, el) => {
+    const anchor = $(el);
+    const link = String(anchor.attr("href") || "");
+    const part = link.split("/novel/")[1];
+    if (!part) return;
 
-  const getChapterSlug = (link) => {
-    if (!link) return "";
-    const parts = link.split("/novel/");
-    return parts[1]?.replace(/\/$/, "") || "";
-  };
+    const slug = part.replace(/\/+$/, "").split("/")[0];
+    if (!slug || seen.has(slug)) return;
 
-  $("#loop-content .page-item-detail").each((_, el) => {
-    const item = $(el);
+    const image = anchor.find("img").first();
+    const title = String(image.attr("alt") || "")
+      .replace(/^Cover\s+/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!title) return;
 
-    const title = item.find(".post-title a").text().trim();
-    const link = item.find(".post-title a").attr("href");
-
-    const image =
-      item.find(".item-thumb img").attr("src") ||
-      item.find(".item-thumb img").attr("data-src");
-
-    // 🔥 ambil chapter TERBARU saja
-    const latestEl = item.find(".list-chapter .chapter-item").first();
-
-    const latestChapter = latestEl.find(".chapter a").text().trim();
-    const latestChapterLink = latestEl.find(".chapter a").attr("href");
-    const latestTime = latestEl.find(".post-on").text().trim();
-
-    if (title) {
-      results.push({
-        source: "meionovels",
-
-        title,
-        slug: getSlug(link), // slug novel
-        detail_link: link,
-
-        image,
-
-        info: latestTime || "", // 🔥 waktu update
-
-        chapter_terbaru: latestChapter || "",
-        chapter_slug: getChapterSlug(latestChapterLink),
-
-        chapter_link: latestChapterLink || "",
-      });
-    }
+    seen.add(slug);
+    results.push({
+      source: "meionovels",
+      title,
+      slug,
+      detail_link: `${MEIO_BASE_URL}/novel/${slug}/`,
+      image: String(image.attr("src") || "").trim(),
+      info: "",
+      chapter_terbaru: "",
+      chapter_slug: "",
+      chapter_link: "",
+    });
   });
 
   return results;
