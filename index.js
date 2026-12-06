@@ -16,6 +16,31 @@ app.use(
   }),
 );
 
+// ── Tanda tangan URL gambar ──────────────────────────────────────────────
+// URL gambar dulu capability tanpa batas: siapa pun yang memegang
+// /<source>/image?url=... bisa menarik gambar selamanya tanpa sesi (bot
+// terukur 5.000+ gambar/hari dari satu IP). Sekarang tiap URL membawa
+// exp+sig. IMAGE_SIGNATURE_MODE=warn (default) hanya mencatat, =enforce
+// menolak 403. Biarkan warn dulu 1 jam setelah deploy, lalu ubah ke enforce.
+const { signImagePath, verifyImageSignature } = require("./imageToken");
+const IMAGE_PATH_RE = /^\/[a-z0-9]+\/image$/;
+const IMAGE_SIGNATURE_MODE = String(process.env.IMAGE_SIGNATURE_MODE || "warn").toLowerCase();
+let lastUnsignedLog = 0;
+
+app.use((req, res, next) => {
+  if (!IMAGE_PATH_RE.test(req.path)) return next();
+  if (verifyImageSignature(req.originalUrl)) return next();
+  if (IMAGE_SIGNATURE_MODE !== "enforce") {
+    const now = Date.now();
+    if (now - lastUnsignedLog > 60000) {
+      lastUnsignedLog = now;
+      console.warn(`[ImageSig] permintaan tanpa tanda tangan (mode warn): ${req.path}`);
+    }
+    return next();
+  }
+  return res.status(403).send("Invalid image signature");
+});
+
 // Logging verbose (Cache Hit / success scrape) dibungkus supaya tidak membanjiri
 // stdout+disk. Di produksi, log rame ini memakan CPU & I/O secara signifikan.
 // Set VERBOSE_SCRAPE_LOG=1 untuk mengaktifkan kembali.
@@ -400,7 +425,7 @@ const MEIO_PROXY_URL =
 
 function toKomikuWorkerImageUrl(imageUrl, req) {
   if (!imageUrl) return "";
-  return `${getRequestBaseUrl(req)}/komiku/image?url=${encodeURIComponent(imageUrl)}`;
+  return signImagePath(`${getRequestBaseUrl(req)}/komiku/image?url=${encodeURIComponent(imageUrl)}`);
 }
 
 function kiryuuHeaders(referer = `${KIRYUU_BASE_URL}/`) {
@@ -443,6 +468,12 @@ function toKiryuuProxyUrl(url) {
 }
 
 function getRequestBaseUrl(req) {
+  // URL gambar di dalam payload IKUT DI-CACHE, jadi kalau diturunkan dari host
+  // request, satu request lewat 127.0.0.1 (health check / tes lokal) akan
+  // meracuni cache: publik dilayani URL "http://127.0.0.1:3012/..." dan gambar
+  // mati untuk semua orang. Pakai base kanonik dari env bila tersedia.
+  const canonical = String(process.env.PUBLIC_IMAGE_BASE || "").trim();
+  if (canonical) return canonical.replace(/\/+$/, "");
   const forwardedProto = req.headers["x-forwarded-proto"];
   const proto = Array.isArray(forwardedProto)
     ? forwardedProto[0]
@@ -482,7 +513,7 @@ function toKiryuuBackendImageUrl(url, req) {
   // yang dibangun frontend (direct gagal -> proxy), supaya egress VPS hanya
   // terpakai saat benar-benar dibutuhkan.
   if (originalUrl.includes("yuucdn.com")) {
-    return `${getRequestBaseUrl(req)}/kiryuu/image?url=${encodeURIComponent(originalUrl)}`;
+    return signImagePath(`${getRequestBaseUrl(req)}/kiryuu/image?url=${encodeURIComponent(originalUrl)}`);
   }
   return originalUrl;
 }
@@ -560,7 +591,7 @@ function toDoujindesuBackendImageUrl(url, req) {
   if (targetUrl.includes("desu.photos/uploads/")) {
     targetUrl = targetUrl.replace("desu.photos/uploads/", "desu.photos/storage/uploads/");
   }
-  return `${getRequestBaseUrl(req)}/doujindesu/image?url=${encodeURIComponent(targetUrl)}`;
+  return signImagePath(`${getRequestBaseUrl(req)}/doujindesu/image?url=${encodeURIComponent(targetUrl)}`);
 }
 
 function rewriteDoujindesuImages(payload, req) {
@@ -717,7 +748,7 @@ function meioImageUrl(imageUrl, req) {
   if (!imageUrl) return "";
   const target = String(imageUrl).trim();
   if (!target.includes("meionovels.com")) return target;
-  return `${getRequestBaseUrl(req)}/meionovels/image?url=${encodeURIComponent(target)}`;
+  return signImagePath(`${getRequestBaseUrl(req)}/meionovels/image?url=${encodeURIComponent(target)}`);
 }
 
 // Rewrite thumbnail harus jalan di SETIAP response (termasuk cache-hit),

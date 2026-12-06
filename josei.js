@@ -3,6 +3,7 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
 const sharp = require("sharp");
+const { signImagePath } = require("./imageToken");
 
 // Matikan cache native libvips + batasi thread agar RSS tidak menumpuk ke batas 1GB PM2.
 sharp.cache(false);
@@ -417,6 +418,10 @@ function normalizeImage(value = "") {
 }
 
 function baseUrl(req) {
+  // Lihat catatan di getRequestBaseUrl: base harus kanonik supaya cache tidak
+  // menyimpan URL 127.0.0.1 untuk pengunjung publik.
+  const canonical = String(process.env.PUBLIC_IMAGE_BASE || "").trim();
+  if (canonical) return canonical.replace(/\/+$/, "");
   const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
   return `${proto}://${req.get("host")}`;
 }
@@ -425,7 +430,7 @@ function proxyImage(value, req) {
   const url = normalizeImage(value);
   if (!url) return "";
   const extra = ROSY_IMG_RE.test(url) ? "&wm=4" : "";
-  return `${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`;
+  return signImagePath(`${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`);
 }
 
 function rewriteImages(payload, req) {

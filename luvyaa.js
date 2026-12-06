@@ -10,6 +10,7 @@
 
 const axios = require("axios");
 const cheerio = require("cheerio");
+const { signImagePath } = require("./imageToken");
 
 const LUVYAA_BASE_URL = "https://v5.luvyaa.co";
 
@@ -123,6 +124,9 @@ function extractTypeFromClass(el, $) {
 
 // Image rewriting logic
 function getRequestBaseUrl(req) {
+  // Lihat catatan di index.js: base kanonik mencegah cache menyimpan URL lokal.
+  const canonical = String(process.env.PUBLIC_IMAGE_BASE || "").trim();
+  if (canonical) return canonical.replace(/\/+$/, "");
   const forwardedProto = req.headers["x-forwarded-proto"];
   const proto = Array.isArray(forwardedProto)
     ? forwardedProto[0]
@@ -132,7 +136,7 @@ function getRequestBaseUrl(req) {
 
 function toLuvyaaBackendImageUrl(url, req) {
   if (!url) return "";
-  return `${getRequestBaseUrl(req)}/luvyaa/image?url=${encodeURIComponent(url)}`;
+  return signImagePath(`${getRequestBaseUrl(req)}/luvyaa/image?url=${encodeURIComponent(url)}`);
 }
 
 function rewriteLuvyaaImages(payload, req) {
