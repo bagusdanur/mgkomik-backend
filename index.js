@@ -2904,18 +2904,35 @@ function sekteChapterTarget(raw) {
       cleaned = value;
     }
   }
-  const segments = cleaned.split("?")[0].split("/").filter(Boolean);
+  // Slug bisa datang ter-encode ("...chapter-4%20End") atau membawa suffix
+  // seperti "-end". Nomor chapter di API Sekte juga menyimpan suffix itu
+  // ("4 End" / "96 End"), jadi suffix TIDAK boleh dibuang — kalau dibuang,
+  // permintaan mengarah ke chapter yang tidak ada dan berakhir 404.
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    /* biarkan apa adanya kalau bukan URI valid */
+  }
+  const segments = cleaned.split("?")[0].replace(/\/+$/, "").split("/").filter(Boolean);
+
+  const normalizePart = (part) => String(part).toLowerCase().replace(/\s+/g, "-");
+
   if (segments.length >= 2) {
     return {
-      seriesSlug: segments[segments.length - 2],
-      chapterPart: segments[segments.length - 1],
+      seriesSlug: segments.slice(0, -1).join("/"),
+      chapterPart: normalizePart(segments[segments.length - 1]),
     };
   }
-  const single = segments[0] || cleaned;
-  const match = single.match(/^(.*)-chapter-([0-9]+(?:\.[0-9]+)?)(?:-|$)/i);
-  if (match) {
-    return { seriesSlug: match[1], chapterPart: `chapter-${match[2]}` };
+
+  const single = normalizePart(segments[0] || cleaned);
+  const marker = single.lastIndexOf("-chapter-");
+  if (marker > 0) {
+    return {
+      seriesSlug: single.slice(0, marker),
+      chapterPart: `chapter-${single.slice(marker + "-chapter-".length)}`,
+    };
   }
+
   return { seriesSlug: "", chapterPart: single };
 }
 
@@ -3179,9 +3196,28 @@ async function scrapeSekteChapter(slug) {
     const target = sekteChapterTarget(slug);
     if (!target.seriesSlug || !target.chapterPart) throw new Error("Slug chapter tidak valid");
 
-    const payload = await sekteApiFetch(
-      `/api/read/${encodeURIComponent(target.seriesSlug)}/${encodeURIComponent(target.chapterPart)}`,
-    );
+    // Nomor chapter di API tidak selalu sama dengan yang dipakai pembaca:
+    // pembaca sering memakai nol di depan ("chapter-08") sedangkan API
+    // menyimpan tanpa nol ("chapter-8"). Coba bentuk apa adanya dulu, lalu
+    // varian tanpa nol, baru menyerah.
+    const candidates = [target.chapterPart];
+    const unpadded = target.chapterPart.replace(/^chapter-0+(\d)/, "chapter-$1");
+    if (unpadded !== target.chapterPart) candidates.push(unpadded);
+
+    let payload = null;
+    let lastError = null;
+    for (const part of candidates) {
+      try {
+        payload = await sekteApiFetch(
+          `/api/read/${encodeURIComponent(target.seriesSlug)}/${encodeURIComponent(part)}`,
+        );
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!payload) throw lastError || new Error("Chapter tidak ditemukan");
+
     const series = payload.series || {};
     const chapter = payload.chapter || {};
     if (!chapter.id && !chapter.title) throw new Error("Chapter tidak ditemukan");
@@ -5432,7 +5468,12 @@ app.get([/^\/sekte\/chapter\/(.+)/, /^\/sektedoujin\/chapter\/(.+)/], async (req
   try {
     const result = await coalescedScrape(cacheKey, () => scrapeSekteChapter(slug));
     if (!result.success) {
-      return res.status(500).json(result);
+      // Chapter yang memang tidak ada di sumber (404 / "tidak ditemukan")
+      // bukan kegagalan server: balas 404 supaya tidak tampil sebagai error
+      // 500 dan tidak mengotori alert.
+      const message = String(result.error || result.message || "");
+      const missing = /404|tidak ditemukan|not found/i.test(message);
+      return res.status(missing ? 404 : 500).json(result);
     }
 
     setCache(cacheKey, result, 1800); // 30 menit (dulu 2 jam)
