@@ -2656,6 +2656,13 @@ function sekteNormalizeImageUrl(url = "") {
     const imageUrl = new URL(value, SEKTE_BASE_URL);
     if (imageUrl.pathname.includes("/assets/img/readerarea.svg")) return "";
 
+    // r2.uqni.net sudah mati (DNS tidak resolve) tapi path yang sama masih
+    // dilayani cdn.uqni.net. Tanpa rewrite ini, chapter lama tampil sebagai
+    // gambar rusak (502) padahal gambarnya ada.
+    if (/^r2\.uqni\.net$/i.test(imageUrl.hostname)) {
+      imageUrl.hostname = "cdn.uqni.net";
+    }
+
     // Situs pembaca berjalan di HTTPS: gambar http:// diblokir browser sebagai
     // mixed content, jadi seluruh chapter tampak rusak. CDN Sekte (cdnkomikindo)
     // melayani HTTPS, jadi naikkan skemanya.
@@ -4292,8 +4299,17 @@ app.get("/komiku/chapter/:slug", async (req, res) => {
 
   try {
     const result = await coalescedScrape(cacheKey, async () => {
+      // Pembaca kadang memakai nomor ber-nol ("chapter-01") sedangkan sumber
+      // menyimpan tanpa nol ("chapter-1"). Tanpa varian ini, chapter yang ada
+      // tetap berakhir "gagal" walau datanya tersedia.
+      const altSlug = slug.replace(/-chapter-0+(\d)/, "-chapter-$1");
+
       const fullUrl = `https://komiku.org/${slug}/`;
       let resData = await scrapeKomikuChapter(fullUrl);
+
+      if (!resData?.success && altSlug !== slug) {
+        resData = await scrapeKomikuChapter(`https://komiku.org/${altSlug}/`);
+      }
 
       // Komiku sejak Okt 2026 dilindungi Cloudflare ("Just a moment"), jadi
       // scrape langsung sering 403. Banyak judul & slug chapter sama persis di
@@ -4307,7 +4323,7 @@ app.get("/komiku/chapter/:slug", async (req, res) => {
       if (!resData?.success) {
         try {
           const altRes = await fetch(
-            `http://127.0.0.1:${PORT}/komikid/chapter/${encodeURIComponent(slug)}`,
+            `http://127.0.0.1:${PORT}/komikid/chapter/${encodeURIComponent(altSlug || slug)}`,
             { signal: AbortSignal.timeout(20000) },
           );
           const alt = await altRes.json();

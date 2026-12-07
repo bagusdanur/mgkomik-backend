@@ -806,21 +806,25 @@ async function scrapeChapter(url) {
 
 async function scrapeSearch(query) {
   try {
-    // Situs baru menyediakan endpoint AJAX khusus pencarian (manga_search).
-    // Jauh lebih stabil daripada menebak markup halaman hasil pencarian.
-    const url = `${BASE_URL}/wp-admin/admin-ajax.php?action=manga_search&q=${encodeURIComponent(query)}`;
+    // Endpoint AJAX lama (admin-ajax.php?action=manga_search) sudah tidak
+    // dipakai situs barunya — permintaan ke sana balas 403/404 sehingga
+    // pencarian selalu kosong. Pakai halaman hasil pencarian biasa dan
+    // parser kartu yang sama dengan listing (/series/).
+    const url = `${BASE_URL}/?s=${encodeURIComponent(query)}`;
     vlog("🌸 Komikindo search URL:", url);
 
-    let arr = await fetchJson(url);
-    if (!Array.isArray(arr)) arr = [];
+    const html = await customFetch(url, { referer: `${BASE_URL}/` });
+    const $ = cheerio.load(html);
+    const parsed = parseSeriesCards($, $("body"), { withChapters: false });
 
-    const results = arr
+    const results = parsed
       .map((it) => ({
         title: it.title || "",
-        image: it.thumbnail || "",
-        detail_link: it.url || "",
-        type_genre: "",
-        update: it.chapter ? `Chapter ${it.chapter}` : "",
+        slug: (String(it.detail_link || "").split("/series/")[1] || "").replace(/\/+$/, ""),
+        image: it.image || "",
+        detail_link: it.detail_link || "",
+        type_genre: it.type_genre || "",
+        update: it.chapter_terbaru || "",
         rating: "",
       }))
       .filter((r) => r.title && r.detail_link);
