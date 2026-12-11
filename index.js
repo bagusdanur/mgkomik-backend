@@ -715,8 +715,30 @@ async function meioFetch(url, options = {}) {
 
   attempts.push({
     label: "cloudscraper",
-    run: async (timeout) =>
-      cloudscraper.request({ uri: url, method, headers, timeout }),
+    run: async (timeout) => {
+      // cloudscraper 4.x tidak punya `.request()` lagi (API-nya hanya .get/.post
+      // dan mengembalikan HTML sebagai string). Memanggil .request() selalu
+      // melempar "cloudscraper.request is not a function" sehingga jalur
+      // terakhir ini tidak pernah dipakai — biang error Komiku/meionovels.
+      const verb = String(method || "GET").toUpperCase();
+      const options = { headers, timeout };
+      let result;
+      if (verb === "POST") {
+        // `request` di balik cloudscraper hanya menerima string/Buffer untuk
+        // body. Objek apa adanya memicu ERR_INVALID_ARG_TYPE.
+        const payload =
+          body == null
+            ? undefined
+            : typeof body === "string" || Buffer.isBuffer(body)
+              ? body
+              : JSON.stringify(body);
+        result = await cloudscraper.post(url, { ...options, body: payload });
+      } else {
+        result = await cloudscraper.get(url, options);
+      }
+      if (typeof result === "string") return result;
+      return (result && typeof result.body === "string" && result.body) || "";
+    },
   });
 
   const errors = [];
