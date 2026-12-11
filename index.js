@@ -1378,7 +1378,8 @@ async function komikuFetch(url, options = {}) {
   });
   attempts.push({
     label: "cloudscraper",
-    run: async (timeout) => cloudscraper.request({ uri: url, method: "GET", headers, timeout }),
+    // cloudscraper 4.x tidak punya `.request()`; pakai method-specific call.
+    run: async (timeout) => cloudscraper.get({ uri: url, headers, timeout }),
   });
 
   const errors = [];
