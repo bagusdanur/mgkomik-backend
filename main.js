@@ -928,12 +928,24 @@ async function scrapeNekopoiEpisode(url) {
       }
     });
 
-    // Pindahkan player streampoi (Ryu-lokal) ke posisi paling atas (pertama)
-    const streampoiIndex = players.findIndex((p) => p.src.includes("streampoi.com"));
-    if (streampoiIndex > -1) {
-      const [streampoiPlayer] = players.splice(streampoiIndex, 1);
-      players.unshift(streampoiPlayer);
+    // Urutkan player berdasarkan host yang benar-benar bisa diputar di dalam
+    // situs. playmogo mengirim `X-Frame-Options: SAMEORIGIN` dan menolak
+    // request server (403), jadi tidak mungkin di-embed — tandai `external`
+    // supaya frontend menampilkan tombol "buka di tab baru", bukan iframe mati.
+    const HOST_RULES = [
+      { match: "streamasia.live", rank: 0, label: "Ryu-lokal (bebas iklan)" },
+      { match: "my3cloud.com", rank: 1, label: null },
+      { match: "streampoi.com", rank: 2, label: "Ryu-lokal" },
+      { match: "playmogo.com", rank: 9, label: "PlayMogo (tab baru)", external: true },
+    ];
+    for (const p of players) {
+      const rule = HOST_RULES.find((r) => p.src.includes(r.match));
+      p.rank = rule ? rule.rank : 5;
+      if (rule?.label) p.label = rule.label;
+      if (rule?.external) p.external = true;
     }
+    players.sort((a, b) => a.rank - b.rank);
+    for (const p of players) delete p.rank;
     const downloads = [];
     $(".nk-download-box .nk-download-row").each((_, row) => {
       const quality = $(row).find(".nk-download-name").text().trim();
@@ -2644,6 +2656,160 @@ app.get("/nekopoi/stream-proxy/:encodedUrl", async (req, res) => {
   } catch (err) {
     console.error("[Streampoi Proxy] Error:", targetUrl, err.message);
     res.status(502).send("Gagal mengambil stream");
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// STREAMASIA RESOLVER — HLS langsung tanpa iklan (pengganti streampoi)
+//
+// Alur: halaman embed → iframe /player/?src=<encoded /api/tg-stream?...> →
+// endpoint itu mengembalikan master playlist m3u8. Playlist & segmen
+// diproksikan lewat backend supaya bebas CORS dan tanpa iklan player.
+// ─────────────────────────────────────────────────────────────────────────────
+async function resolveStreamasia(embedUrl) {
+  const ua = randomUA();
+  const page = await axios.get(embedUrl, {
+    headers: { "User-Agent": ua, Referer: "https://nekopoi.online/", Accept: "text/html,application/xhtml+xml" },
+    timeout: 15000,
+    responseType: "text",
+    validateStatus: () => true,
+  });
+  if (page.status !== 200) return null;
+
+  const html = String(page.data || "");
+  const iframeMatch = html.match(/\/player\/\?[^"'\s>]+/);
+  if (!iframeMatch) return null;
+
+  const iframeUrl = new URL(iframeMatch[0], "https://streamasia.live");
+  const inner = iframeUrl.searchParams.get("src");
+  if (!inner) return null;
+
+  const masterUrl = new URL(decodeURIComponent(inner), "https://streamasia.live").toString();
+  const master = await axios.get(masterUrl, {
+    headers: { "User-Agent": ua, Referer: embedUrl, Accept: "*/*" },
+    timeout: 15000,
+    responseType: "text",
+    validateStatus: () => true,
+  });
+  if (master.status !== 200 || !String(master.data).startsWith("#EXTM3U")) return null;
+
+  return { ua, referer: embedUrl, masterUrl };
+}
+
+app.get("/nekopoi/resolve-streamasia", async (req, res) => {
+  const url = String(req.query.url || "");
+  if (!url || !url.includes("streamasia.live")) {
+    return res.status(400).json({
+      success: false,
+      message: "Parameter 'url' harus berupa URL streamasia.live yang valid",
+    });
+  }
+
+  const cacheKey = `streamasia_resolve_${url}`;
+
+  try {
+    // Yang di-cache HANYA hasil resolusi (host-independent). URL proxy harus
+    // dibangun per request, kalau tidak request pertama dari localhost akan
+    // menyimpan base 127.0.0.1 dan dipakai semua pengunjung.
+    let info = getCache(cacheKey);
+    if (!info) {
+      info = await resolveStreamasia(url);
+      if (!info) {
+        return res.status(502).json({ success: false, message: "Gagal mengekstrak stream dari streamasia" });
+      }
+      setCache(cacheKey, info, 60 * 20);
+    }
+
+    const ck = Buffer.from(JSON.stringify({ u: info.ua, r: info.referer })).toString("base64url");
+    const baseUrl = getRequestBaseUrl(req);
+    return res.json({
+      success: true,
+      data: {
+        m3u8: info.masterUrl,
+        m3u8_proxy: `${baseUrl}/nekopoi/streamasia-proxy/${encodeURIComponent(info.masterUrl)}?ck=${ck}`,
+      },
+    });
+  } catch (err) {
+    return res.status(502).json({ success: false, message: `Gagal mengekstrak stream: ${err.message}` });
+  }
+});
+
+app.get("/nekopoi/streamasia-proxy/:encodedUrl", async (req, res) => {
+  const target = decodeURIComponent(req.params.encodedUrl || "");
+  if (!/^https?:\/\//.test(target)) return res.status(400).send("URL invalid");
+
+  let ua = randomUA();
+  let referer = "https://streamasia.live/";
+  const ck = typeof req.query.ck === "string" ? req.query.ck : "";
+  try {
+    const parsed = JSON.parse(Buffer.from(ck, "base64url").toString("utf8"));
+    if (parsed.u) ua = parsed.u;
+    if (parsed.r) referer = parsed.r;
+  } catch {
+    // tanpa ck: pakai UA acak + referer default, biasanya masih cukup.
+  }
+
+  const baseUrl = getRequestBaseUrl(req);
+  const suffix = ck ? `?ck=${ck}` : "";
+
+  try {
+    const upstream = await axios.get(target, {
+      headers: {
+        "User-Agent": ua,
+        Referer: referer,
+        Accept: "*/*",
+        "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+        ...(req.headers.range ? { Range: req.headers.range } : {}),
+      },
+      timeout: 20000,
+      responseType: "arraybuffer",
+      maxRedirects: 5,
+      validateStatus: () => true,
+    });
+
+    const buf = Buffer.from(upstream.data);
+    const head = buf.toString("utf8", 0, Math.min(buf.length, 200));
+
+    if (head.startsWith("#EXTM3U")) {
+      const proxify = (value) => {
+        let abs = String(value).trim();
+        if (!abs) return abs;
+        if (!abs.startsWith("http")) {
+          abs = abs.startsWith("/")
+            ? `https://streamasia.live${abs}`
+            : new URL(abs, target).toString();
+        }
+        return `${baseUrl}/nekopoi/streamasia-proxy/${encodeURIComponent(abs)}${suffix}`;
+      };
+
+      const playlist = buf
+        .toString("utf8")
+        .split("\n")
+        .map((line) => {
+          if (line.startsWith("#")) {
+            return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${proxify(uri)}"`);
+          }
+          if (!line.trim()) return line;
+          return proxify(line);
+        })
+        .join("\n");
+
+      res.set("Content-Type", "application/vnd.apple.mpegurl");
+      res.set("Access-Control-Allow-Origin", "*");
+      res.set("Cache-Control", "no-cache");
+      return res.send(playlist);
+    }
+
+    res.status(upstream.status === 206 ? 206 : 200);
+    res.set("Content-Type", String(upstream.headers["content-type"] || "video/mp2t"));
+    if (upstream.headers["content-range"]) res.set("Content-Range", String(upstream.headers["content-range"]));
+    if (upstream.headers["content-length"]) res.set("Content-Length", String(upstream.headers["content-length"]));
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Cache-Control", "public, max-age=86400");
+    return res.send(buf);
+  } catch (err) {
+    console.error("[StreamAsia Proxy] Error:", target.slice(0, 120), err.message);
+    return res.status(502).send("Gagal mengambil stream");
   }
 });
 
