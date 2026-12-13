@@ -1172,12 +1172,14 @@ async function scrapeKiryuuDetail(url) {
     // ================= CHAPTER =================
     // ================= CHAPTER =================
     const chapters = [];
+    let kiryuuMangaId = null;
 
     try {
       const bodyClass = $("body").attr("class") || "";
       const matchId = bodyClass.match(/postid-(\d+)/);
 
       const manga_id = matchId ? matchId[1] : null;
+      kiryuuMangaId = manga_id;
 
       if (manga_id) {
         const ajaxUrl = `${KIRYUU_BASE_URL}/wp-admin/admin-ajax.php?manga_id=${manga_id}&page=1&action=chapter_list`;
@@ -1239,6 +1241,7 @@ async function scrapeKiryuuDetail(url) {
         info: lastUpdate || "", // 🔥 ini TIME UPDATE
 
         total_chapter: chapters.length, // ✅ isi otomatis
+        manga_id: kiryuuMangaId,
         chapters: chapters,
       },
     };
@@ -4096,14 +4099,15 @@ app.get("/kiryuu/home", async (req, res) => {
 });
 
 // === Normalisasi thumbnail Komiku ===
-// Domain thumbnail.komiku.to (103.42.245.164) sudah mati — koneksi TCP timeout —
-// sedangkan thumbnail.komiku.org (Cloudflare) melayani path yang sama persis.
-// HTML sumber komiku masih menulis URL .to, jadi cover di detail/terbaru/home/list
-// tidak pernah termuat ("No Image"). Semua response JSON di bawah /komiku
-// (termasuk yang datang dari cache) dinormalisasi di satu titik ini.
+// Host yang hidup berganti-ganti: dulu .to mati dan .org (Cloudflare) hidup,
+// sekarang kebalikannya — thumbnail.komiku.org NXDOMAIN, sedangkan
+// thumbnail.komiku.to (Cloudflare) melayani path yang sama persis.
+// HTML sumber komiku selalu menulis .to, jadi semua varian disatukan ke .to.
+// Semua response JSON di bawah /komiku (termasuk yang datang dari cache)
+// dinormalisasi di satu titik ini.
 function fixKomikuThumb(value) {
   if (typeof value === "string") {
-    return value.replace(/:\/\/thumbnail\.komiku\.to\//g, "://thumbnail.komiku.org/");
+    return value.replace(/:\/\/thumbnail\.komiku\.(?:org|to|id|co\.id)\//g, "://thumbnail.komiku.to/");
   }
   if (Array.isArray(value)) return value.map(fixKomikuThumb);
   if (value && typeof value === "object") {
@@ -5223,6 +5227,97 @@ app.get("/kiryuu/detail/:slug", async (req, res) => {
   }
 });
 
+// Daftar chapter Kiryuu via admin-ajax, satu halaman per panggilan.
+async function fetchKiryuuChapterPage(mangaId, page = 1, referer = `${KIRYUU_BASE_URL}/`) {
+  const ajaxUrl = `${KIRYUU_BASE_URL}/wp-admin/admin-ajax.php?manga_id=${mangaId}&page=${page}&action=chapter_list`;
+  const html = await kiryuuFetch(ajaxUrl, {
+    referer,
+    timeout: 20000,
+    headers: {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "X-Requested-With": "XMLHttpRequest",
+    },
+  });
+  const $$ = cheerio.load(html);
+  const rows = [];
+  $$("#chapter-list > div").each((i, el) => {
+    const node = $$(el);
+    const link = node.find("a").attr("href") || "";
+    if (!link) return;
+    rows.push({
+      title: node.find("span").first().text().trim(),
+      link,
+      slug: link.split("/manga/")[1]?.replace(/\/$/, "") || "",
+    });
+  });
+  return rows;
+}
+
+/**
+ * Chapter Kiryuu punya dua bentuk slug:
+ *   - "eleceed/chapter-404.147631" → /manga/eleceed/chapter-404.147631/ valid
+ *   - "eleceed-chapter-404"        → /manga/eleceed-chapter-404/ = 404
+ * Bentuk kedua dipetakan ke URL asli lewat daftar chapter halaman detail.
+ */
+async function resolveKiryuuChapterUrl(slug) {
+  const directUrl = `${KIRYUU_BASE_URL}/manga/${slug}/`;
+  // Fitur ini berbiaya egress (detail + daftar chapter), jadi MATI secara
+  // default. Nyalakan hanya bila memang dibutuhkan:
+  //   KIRYUU_CHAPTER_MAP=on pm2 restart ryukomik-backend
+  if (process.env.KIRYUU_CHAPTER_MAP !== "on") return directUrl;
+  if (/chapter-[\d.]+\.\d+/i.test(slug)) return directUrl;
+
+  const match = String(slug).match(/^(.*?)-chapter-([\d.]+)$/i);
+  if (!match) return directUrl;
+
+  const mangaSlug = match[1];
+  const chapterNo = Number.parseFloat(match[2]);
+  if (!Number.isFinite(chapterNo)) return directUrl;
+
+  const resolvedKey = `kiryuu:churl:${slug}`;
+  const cachedUrl = getCache(resolvedKey);
+  if (cachedUrl) return cachedUrl;
+
+  const detailKey = `kiryuu:detail:${mangaSlug}`;
+  let detail = getCache(detailKey);
+  if (!detail?.success) {
+    detail = await scrapeKiryuuDetail(`${KIRYUU_BASE_URL}/manga/${mangaSlug}/`);
+    if (detail?.success) setCache(detailKey, detail, 900);
+  }
+
+  const pickLink = (rows) => {
+    const row = rows.find((r) => {
+      const num = `${r.link} ${r.slug}`.match(/chapter-([\d.]+)/i);
+      return num && Number.parseFloat(num[1]) === chapterNo;
+    });
+    return row?.link || "";
+  };
+
+  let targetLink = pickLink(Array.isArray(detail?.data?.chapters) ? detail.data.chapters : []);
+
+  // Chapter lama biasanya tidak ada di halaman pertama; telusuri halaman lanjut.
+  if (!targetLink && detail?.data?.manga_id) {
+    const referer = `${KIRYUU_BASE_URL}/manga/${mangaSlug}/`;
+    for (let page = 2; page <= 8 && !targetLink; page += 1) {
+      try {
+        const rows = await fetchKiryuuChapterPage(detail.data.manga_id, page, referer);
+        if (!rows.length) break;
+        targetLink = pickLink(rows);
+      } catch (err) {
+        console.log(`[Kiryuu] Gagal ambil daftar chapter halaman ${page}:`, err.message);
+        break;
+      }
+    }
+  }
+
+  if (targetLink) {
+    setCache(resolvedKey, targetLink, 6 * 3600);
+    console.log(`[Kiryuu] ${slug} → ${targetLink}`);
+    return targetLink;
+  }
+  return directUrl;
+}
+
 app.get(/^\/kiryuu\/chapter\/(.+)/, async (req, res) => {
   const slug = req.params[0];
 
@@ -5235,7 +5330,7 @@ app.get(/^\/kiryuu\/chapter\/(.+)/, async (req, res) => {
 
   try {
     const result = await coalescedScrape(cacheKey, async () => {
-      const fullUrl = `${KIRYUU_BASE_URL}/manga/${slug}/`;
+      const fullUrl = await resolveKiryuuChapterUrl(slug);
       const chapter = await scrapeKiryuuChapter(fullUrl);
       const probe = await probeKiryuuChapterImages(chapter);
       const rewritten = rewriteKiryuuImages(chapter, req);
