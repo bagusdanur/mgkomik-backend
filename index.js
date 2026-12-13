@@ -410,7 +410,10 @@ async function coalescedScrape(urlKey, scrapeFn) {
 }
 
 
-const KIRYUU_BASE_URL = "https://v7.kiryuu.to";
+// v7.kiryuu.to sekarang 301 ke v8 dan redirect-nya MEMBUANG query string
+// (admin-ajax tanpa parameter → balas "0"), jadi daftar chapter selalu kosong.
+// Pakai v8 langsung; masih bisa ditimpa lewat env kalau host pindah lagi.
+const KIRYUU_BASE_URL = process.env.KIRYUU_BASE_URL || "https://v8.kiryuu.to";
 const KIRYUU_PROXY_URL =
   process.env.KIRYUU_PROXY_URL || "https://proxy.akunncoc992.workers.dev/?url=";
 const YUUCDN_PROXY_URL =
@@ -1655,7 +1658,11 @@ async function scrapeKomikuChapter(url) {
     const images = [];
     $("#Baca_Komik img").each((i, el) => {
       let src = $(el).attr("data-src") || $(el).attr("src");
-      if (src && !src.startsWith("http")) src = "https:" + src;
+      if (!src) return;
+      if (!src.startsWith("http")) src = "https:" + src;
+      // Halaman chapter menyisipkan banner iklan (mis. /asset/img/opening.webp)
+      // di kontainer yang sama; jangan pernah dianggap halaman komik.
+      if (/\/asset\/img\//i.test(src)) return;
       images.push(src);
     });
 
@@ -4915,6 +4922,12 @@ function isAllowedKomikuImageUrl(url) {
     }
 
     if (ALLOWED_KOMIKU_HOSTS.has(parsed.hostname)) {
+      return true;
+    }
+
+    // CDN gambar baru (tema komiku 2026): img.mangaku.top. Tanpa ini semua
+    // halaman chapter balas 403 walau berkasnya sehat.
+    if (parsed.hostname === "img.mangaku.top" || parsed.hostname.endsWith(".mangaku.top")) {
       return true;
     }
 
