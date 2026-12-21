@@ -313,12 +313,51 @@ async function applyRosyPatches(imageUrl, rawBuf, rawContentType) {
       composites.push({ input: patchBuf, left, top });
     }
     if (!composites.length) return { buffer: rawBuf, contentType: rawContentType };
-    const cleanBuf = await sharp(rawBuf).composite(composites).webp({ quality: 85 }).toBuffer();
-    return { buffer: cleanBuf, contentType: "image/webp" };
+
+    return await compositeWithFallback(rawBuf, composites, rawContentType, meta.filename);
   } catch (error) {
-    console.warn(`[Josei Patch Composite Error] ${meta.filename}: ${error.message}`);
+    console.error(`[Josei Patch Composite Error] ${meta.filename}: ${error.message}`);
     return { buffer: rawBuf, contentType: rawContentType };
   }
+}
+
+// WebP punya batas dimensi 16383×16383 (libwebp). Strip manhwa webtoon
+// RosyScans sering lebih tinggi dari itu → sharp melempar
+// "Processed image is too large for the WebP format". Dulu catch block-nya
+// langsung mengembalikan gambar mentah tanpa patch, jadi watermark RosyScans
+// bocor ke reader.
+// Strategi: WebP → JPEG (batas 65535px) → resize ≤16000px lalu composite.
+async function compositeWithFallback(rawBuf, composites, rawContentType, label = "image") {
+  try {
+    const cleanBuf = await sharp(rawBuf).composite(composites).webp({ quality: 85 }).toBuffer();
+    return { buffer: cleanBuf, contentType: "image/webp" };
+  } catch (webpErr) {
+    console.warn(`[Josei Patch] WebP gagal untuk ${label} (${webpErr.message}), fallback ke JPEG`);
+  }
+
+  try {
+    const cleanBuf = await sharp(rawBuf).composite(composites).jpeg({ quality: 90 }).toBuffer();
+    return { buffer: cleanBuf, contentType: "image/jpeg" };
+  } catch (jpegErr) {
+    console.warn(`[Josei Patch] JPEG juga gagal untuk ${label} (${jpegErr.message}), resize + retry`);
+  }
+
+  const srcMeta = await sharp(rawBuf).metadata();
+  const maxDim = 16000;
+  const scale = Math.min(1, maxDim / Math.max(srcMeta.width, srcMeta.height));
+  const resizedBuf = await sharp(rawBuf)
+    .resize(Math.round(srcMeta.width * scale), Math.round(srcMeta.height * scale))
+    .jpeg()
+    .toBuffer();
+  const resizedMeta = await sharp(resizedBuf).metadata();
+  const scaledComposites = composites.map((c) => ({
+    input: c.input,
+    left: Math.round(c.left * scale),
+    top: Math.round(c.top * scale),
+  }));
+  const cleanBuf = await sharp(resizedBuf).composite(scaledComposites).jpeg({ quality: 88 }).toBuffer();
+  console.info(`[Josei Patch] ${label}: resize ${srcMeta.width}x${srcMeta.height} → ${resizedMeta.width}x${resizedMeta.height}, composite OK (JPEG)`);
+  return { buffer: cleanBuf, contentType: "image/jpeg" };
 }
 
 function clean(value, fallback = "") {
@@ -840,4 +879,4 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
   console.log("Josei routes registered: /josei/pustaka, /josei/filters, /josei/pustaka-filter, /josei/search, /josei/detail/:slug, /josei/chapter/:seriesSlug/:chapterSlug, /josei/image");
 };
 
-module.exports._test = { parseCards, parseDetail, parseChapter, parsePage, normalizeImage, indonesiaRelativeTime, scrapePustaka, scrapeFilters, scrapePustakaFilter, scrapeSearch, scrapeDetail, scrapeChapter };
+module.exports._test = { parseCards, parseDetail, parseChapter, parsePage, normalizeImage, indonesiaRelativeTime, compositeWithFallback, applyRosyPatches, scrapePustaka, scrapeFilters, scrapePustakaFilter, scrapeSearch, scrapeDetail, scrapeChapter };
