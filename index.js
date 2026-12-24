@@ -2210,6 +2210,9 @@ const DOUJINDESU_IMAGE_HOSTS = new Set([
   "desu.pics",
   "pic.desu.xxx",
   "doujin.desu.xxx",
+  // CDN thumbnail baru: cdn-static.desu.xxx (2026-12). Tanpa "desu.xxx"
+  // seluruh thumbnail & halaman dari host ini ditolak 400 "tidak valid".
+  "desu.xxx",
 ]);
 
 function isAllowedDoujindesuImageUrl(value) {
