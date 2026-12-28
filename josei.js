@@ -44,10 +44,51 @@ const SHIELD_MOD = 89;
 const SHIELD_MIN_V = 1795000000;
 const PATCH_MIN_V = 1795500000;
 const ROSY_IMG_RE = /uploads\/manga-images\/(\d+)\/([^/?#]+)\/([^/?#]+)/i;
-const PATCH_CACHE_TTL_MS = 30 * 60 * 1000;
-const PATCH_CACHE_MAX = 20;
+const PATCH_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const PATCH_CACHE_MAX = 200;
 const patchMapCache = new Map();
 const patchMapInflight = new Map();
+
+// Worker proxy untuk img.rosyscans.id gampang membalas 429 kalau banyak
+// chapter dibuka bersamaan; tanpa jeda, patch map gagal diambil dan watermark
+// bocor ke reader. Ambil patch map maksimal 2 sekaligus + ulangi 429/503.
+const PATCH_FETCH_MAX_CONCURRENCY = 2;
+let patchFetchActive = 0;
+const patchFetchWaiters = [];
+function withPatchSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      patchFetchActive += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          patchFetchActive -= 1;
+          const next = patchFetchWaiters.shift();
+          if (next) next();
+        });
+    };
+    if (patchFetchActive < PATCH_FETCH_MAX_CONCURRENCY) run();
+    else patchFetchWaiters.push(run);
+  });
+}
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function axiosGetRetry(url, options, label = "josei") {
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await axios.get(url, options);
+    } catch (error) {
+      lastError = error;
+      const status = error?.response?.status;
+      if (status !== 429 && status !== 503) throw error;
+      const retryAfter = Number(error?.response?.headers?.["retry-after"]);
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 800 * attempt;
+      await sleepMs(Math.min(wait, 6000));
+    }
+  }
+  throw lastError;
+}
 const ROSY_WASM_BYTES = Buffer.from(
   "AGFzbQEAAAABKgVgBH9/f38AYAAAYAZ/f39/f38AYAZ/f39/f38Bf2AIf39/f39/f38BfwMGBQABAgMEBQUBASCAAgcaAwZtZW1vcnkCAAVwcm9vZgADBWNyeXB0AAQKyQYFeAEEfyAAKAIAIQQgASgCACEFIAIoAgAhBiADKAIAIQcgBCAFaiIEIAdzQRB3IQcgBiAHaiIGIAVzQQx3IQUgBCAFaiIEIAdzQQh3IQcgBiAHaiIGIAVzQQd3IQUgACAENgIAIAEgBTYCACACIAY2AgAgAyAHNgIAC/IBAQF/QQAhAAJAA0AgAEHAAE8NAUGAASAAakHAACAAaigCADYCACAAQQRqIQAMAAsLQQAhAAJAA0AgAEEKTw0BQYABQZABQaABQbABEABBhAFBlAFBpAFBtAEQAEGIAUGYAUGoAUG4ARAAQYwBQZwBQawBQbwBEABBgAFBlAFBqAFBvAEQAEGEAUGYAUGsAUGwARAAQYgBQZwBQaABQbQBEABBjAFBkAFBpAFBuAEQACAAQQFqIQAMAAsLQQAhAAJAA0AgAEHAAE8NAUHAASAAakGAASAAaigCAEHAACAAaigCAGo2AgAgAEEEaiEADAALCwuKAgEFf0HAAEHl8MGLBjYCAEHEAEHuyIGZAzYCAEHIAEGy2ojLBzYCAEHMAEH0yoHZBjYCAEHFu/KIeCEHQbnz3fF5IQhB65Svr3ghCUEAIQYCQANAIAYgAU8NASAAIAZqLQAAIQogByAKc0GTg4AIbCEHIAggCiAGanNBBXdBrdbTvgJsIQggCSAKaiAHakEHdyAIcyEJIAZBAWohBgwACwtBACEGAkADQCAGQQhPDQFB0AAgBkEEbGogBkEEbCgCACACIAZBA2p3cyADIAZBB2p3cyAEIAZBC2p3czYCACAGQQFqIQYMAAsLQfAAIAU2AgBB9AAgBzYCAEH4ACAINgIAQfwAIAk2AgALRQEBfyAAIAEgAiADIARBxqDNkgUQAhABQQAhBgJAA0AgBkEQTw0BIAUgBmpBwAEgBmotAAA6AAAgBkEBaiEGDAALC0EQC4cBAQN/QQEgB0GAgARsaiEKIAIgAyAEIAUgBiAKEAJBACEIAkADQCAIIAFPDQFB8AAgCjYCABABIApBAWohCkEAIQkCQANAIAlBwABPDQEgCCABTw0BIAAgCGogACAIai0AAEHAASAJai0AAHM6AAAgCEEBaiEIIAlBAWohCQwACwsMAAsLIAELCyYBAEEACyAgvuDjdUbKlXLloPwXkP2gUpe1xSimEdxRgZPza7hP9g==",
   "base64"
@@ -191,7 +232,7 @@ async function fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum) {
   const wasm = instance.exports;
 
   const hsUrl = `https://img.rosyscans.id/p.php?m=k&id=${encodeURIComponent(seriesId)}&ch=${encodeURIComponent(chapterNum)}&_=${Date.now()}`;
-  const hsRes = await axios.get(wrap(hsUrl), { headers: hdrs, timeout: 15000 });
+  const hsRes = await axiosGetRetry(wrap(hsUrl), { headers: hdrs, timeout: 15000 });
   const hs = hsRes.data;
   if (!hs || typeof hs !== "object" || !hs.n || !hs.s) {
     throw new Error("Handshake p.php tidak valid");
@@ -212,7 +253,7 @@ async function fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum) {
       `&n=${encodeURIComponent(hs.n)}&e=${exp}&s=${encodeURIComponent(hs.s)}` +
       `&t=${tHex}&w=${hs.w | 0}`;
 
-    const r = await axios.get(wrap(dUrl), {
+    const r = await axiosGetRetry(wrap(dUrl), {
       headers: hdrs,
       responseType: "arraybuffer",
       timeout: 20000,
@@ -263,7 +304,7 @@ async function getRosyPatchMap(seriesId, chapterNum, v) {
     let pmap = null;
     for (const proxyBase of transports) {
       try {
-        pmap = await fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum);
+        pmap = await withPatchSlot(() => fetchRosyPatchMapViaProxy(proxyBase, seriesId, chapterNum));
         if (pmap) break;
       } catch (error) {
         console.warn(`[Josei Patch Warning] ${key} (${proxyBase ? "worker" : "direct"}): ${error.message}`);
@@ -293,31 +334,80 @@ async function applyRosyPatches(imageUrl, rawBuf, rawContentType) {
   const pmap = await getRosyPatchMap(meta.seriesId, meta.chapterNum, meta.v);
   const patches = pmap?.[meta.filename];
   if (!Array.isArray(patches) || !patches.length) {
-    return { buffer: rawBuf, contentType: rawContentType };
+    // Watermark belum tentu hilang → JANGAN di-cache (biar request berikutnya
+    // mencoba ambil patch map lagi), tapi tetap sajikan gambarnya.
+    console.warn(
+      `[Josei Patch Missing] ${meta.seriesId}/${meta.chapterNum}/${meta.filename} ` +
+        `v=${meta.v} pmap=${pmap ? Object.keys(pmap).length + " entri" : "null"}`,
+    );
+    return { buffer: rawBuf, contentType: rawContentType, cacheable: false };
   }
 
   try {
     const imgMeta = await sharp(rawBuf).metadata();
     if (!imgMeta.width || !imgMeta.height) return { buffer: rawBuf, contentType: rawContentType };
-    const composites = [];
+    const W = imgMeta.width;
+    const H = imgMeta.height;
+
+    // Patch RosyScans berupa BAND watermak selebar gambar (left 0, width 100)
+    // yang disisipkan di antara panel. Isi patch-nya sendiri gambar watermark
+    // (honeypot), jadi jangan di-composite — buang band-nya (crop vertikal).
+    const bands = [];
     for (const entry of patches) {
       if (!Array.isArray(entry) || entry.length < 5) continue;
-      const [leftPct, topPct, widthPct, heightPct, b64] = entry;
-      const left = Math.max(0, Math.round((leftPct / 100) * imgMeta.width));
-      const top = Math.max(0, Math.round((topPct / 100) * imgMeta.height));
-      const width = Math.max(1, Math.min(imgMeta.width - left, Math.round((widthPct / 100) * imgMeta.width)));
-      const height = Math.max(1, Math.min(imgMeta.height - top, Math.round((heightPct / 100) * imgMeta.height)));
-      const patchBuf = await sharp(Buffer.from(b64, "base64"))
-        .resize(width, height, { fit: "fill" })
-        .toBuffer();
-      composites.push({ input: patchBuf, left, top });
+      const [leftPct, topPct, widthPct, heightPct] = entry;
+      if (widthPct < 90 || (leftPct ?? 0) > 5) continue;
+      const top = Math.max(0, Math.round((topPct / 100) * H));
+      const height = Math.round((heightPct / 100) * H);
+      if (height < 8) continue;
+      bands.push({ top, bottom: Math.min(H, top + height) });
     }
-    if (!composites.length) return { buffer: rawBuf, contentType: rawContentType };
+    if (!bands.length) return { buffer: rawBuf, contentType: rawContentType, cacheable: false };
 
-    return await compositeWithFallback(rawBuf, composites, rawContentType, meta.filename);
+    bands.sort((a, b) => a.top - b.top);
+    const merged = [];
+    for (const band of bands) {
+      const last = merged[merged.length - 1];
+      if (last && band.top <= last.bottom) last.bottom = Math.max(last.bottom, band.bottom);
+      else merged.push({ ...band });
+    }
+
+    const segments = [];
+    let cursor = 0;
+    for (const band of merged) {
+      if (band.top > cursor) segments.push({ top: cursor, height: band.top - cursor });
+      cursor = Math.max(cursor, band.bottom);
+    }
+    if (cursor < H) segments.push({ top: cursor, height: H - cursor });
+    if (segments.length === 0) return { buffer: rawBuf, contentType: rawContentType, cacheable: false };
+
+    const pieces = [];
+    for (const seg of segments) {
+      pieces.push(await sharp(rawBuf).extract({ left: 0, top: seg.top, width: W, height: seg.height }).toBuffer());
+    }
+    const totalH = segments.reduce((sum, seg) => sum + seg.height, 0);
+    let offset = 0;
+    const composites = pieces.map((input, i) => {
+      const item = { input, left: 0, top: offset };
+      offset += segments[i].height;
+      return item;
+    });
+    try {
+      const out = await sharp({ create: { width: W, height: totalH, channels: 3, background: "#ffffff" } })
+        .composite(composites)
+        .webp({ quality: 90 })
+        .toBuffer();
+      return { buffer: out, contentType: "image/webp", cacheable: true };
+    } catch (webpErr) {
+      const out = await sharp({ create: { width: W, height: totalH, channels: 3, background: "#ffffff" } })
+        .composite(composites)
+        .jpeg({ quality: 90 })
+        .toBuffer();
+      return { buffer: out, contentType: "image/jpeg", cacheable: true };
+    }
   } catch (error) {
     console.error(`[Josei Patch Composite Error] ${meta.filename}: ${error.message}`);
-    return { buffer: rawBuf, contentType: rawContentType };
+    return { buffer: rawBuf, contentType: rawContentType, cacheable: false };
   }
 }
 
@@ -736,6 +826,49 @@ async function scrapePustakaFilter({ page = 1, orderby = "modified", tipe = "", 
 }
 
 async function scrapeSearch(query, page = 1) {
+  if (page === 1) {
+    try {
+      const body = new URLSearchParams({ action: "ts_ac_do_search", ts_ac_query: query });
+      const res = await axios.post(`${BASE}/wp-admin/admin-ajax.php`, body.toString(), {
+        headers: {
+          ...headers(`${BASE}/`),
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json, text/plain, */*",
+        },
+        timeout: 12000,
+      });
+      const all = res.data?.series?.[0]?.all;
+      if (Array.isArray(all) && all.length > 0) {
+        const mapped = all
+          .map((item) => {
+            const detailLink = String(item.post_link || "").trim();
+            const slug = pathSlug(detailLink, "manga");
+            const title = clean(item.post_title || "");
+            if (!slug || !title) return null;
+            return {
+              title,
+              image: normalizeImage(item.post_image || ""),
+              detail_link: detailLink,
+              type_genre: clean(String(item.post_type || item.post_genres || "").split(",")[0] || ""),
+              update: clean(item.post_latest || ""),
+              rating: "0",
+              slug,
+            };
+          })
+          .filter(Boolean);
+        if (mapped.length > 0) {
+          return {
+            success: true,
+            query,
+            meta: { currentPage: 1, totalPages: 1, totalItems: mapped.length, hasNextPage: false },
+            data: mapped,
+          };
+        }
+      }
+    } catch (_) {
+      // Fallback ke pencarian HTML di bawah
+    }
+  }
   const params = new URLSearchParams({ s: query });
   if (page > 1) params.set("paged", String(page));
   const items = parseCards(await joseiFetch(`/?${params}`), ".listupd .bs");
@@ -757,7 +890,7 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
       const imageUrl = normalizeImage(req.query.url);
       const parsed = new URL(imageUrl);
       if (parsed.protocol !== "https:" || !isAllowedImageUrl(parsed)) return res.status(400).send("URL gambar Josei tidak valid");
-      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm4` : imageUrl;
+      const cacheKey = ROSY_IMG_RE.test(imageUrl) ? `${imageUrl}#wm6` : imageUrl;
       const cached = getImageCache(cacheKey);
       if (cached) {
         return res.set('Content-Type', cached.contentType).set('Cache-Control', 'public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800').send(cached.buffer);
@@ -767,8 +900,8 @@ module.exports = function registerJosei(app, { getCache, setCache, coalescedScra
       const response = await axios.get(targetUrl, { headers: headers(BASE), responseType: "arraybuffer", timeout: 25000 });
       const rawBuf = Buffer.from(response.data);
       const rawType = response.headers["content-type"] || "image/jpeg";
-      const { buffer, contentType } = await applyRosyPatches(imageUrl, rawBuf, rawType);
-      setImageCache(cacheKey, buffer, contentType);
+      const { buffer, contentType, cacheable } = await applyRosyPatches(imageUrl, rawBuf, rawType);
+      if (cacheable !== false) setImageCache(cacheKey, buffer, contentType);
       res.set("Content-Type", contentType);
       res.set("Cache-Control", "public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800");
       res.send(buffer);
