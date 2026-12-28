@@ -558,7 +558,10 @@ function baseUrl(req) {
 function proxyImage(value, req) {
   const url = normalizeImage(value);
   if (!url) return "";
-  const extra = ROSY_IMG_RE.test(url) ? "&wm=4" : "";
+  // pv=6: penanda versi pipeline pembersih watermark. Dinaikkan supaya URL
+  // gambar berubah → cache browser/CDN lama (yang masih ber-watermark) tidak
+  // dipakai lagi walau URL sebelumnya sudah tersimpan 7 hari.
+  const extra = ROSY_IMG_RE.test(url) ? "&wm=4&pv=6" : "";
   return signImagePath(`${baseUrl(req)}/josei/image?url=${encodeURIComponent(url)}${extra}`);
 }
 
