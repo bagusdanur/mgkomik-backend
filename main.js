@@ -2818,6 +2818,11 @@ app.get("/nekopoi/streamasia-proxy/:encodedUrl", async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 require("./otakudesu")(app, { getCache, setCache });
 
+// DRACIN ROUTES (sumber: huangguodrama.ai/id/library/ — drama pendek AI Sub Indo)
+require("./dracin")(app, { getCache, setCache, getRequestBaseUrl });
+// DRACIN source baru: guo.watch ("guo") & huang.guo.xxx ("huang") — kontrak sama
+require("./dracin-guo")(app, { getCache, setCache });
+
 // ─────────────────────────────────────────────────────────────────────────────
 // STREAM RESOLVER (mode "ryu-lokal": ambil video mentah dari player, buang iklan)
 // Saat ini hanya filedon yang berhasil (lihat catatan di stream-resolver.js).
