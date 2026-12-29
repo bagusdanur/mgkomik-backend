@@ -236,28 +236,32 @@ function parseDetailHtml(html, id, sourceKey) {
   };
 }
 
-// ── Cookie age-gate untuk huang.guo.xxx ────────────────────────────────────
-const ageCookies = {}; // src -> "name=value; name2=value2"
-
-async function getAgeCookie(srcKey) {
-  if (ageCookies[srcKey]) return ageCookies[srcKey];
+// ── Cookie sesi + age-gate (guo.watch & huang.guo.xxx) ─────────────────────
+// /api/play memakai sesi cookie (guo_vid) dan memberi kuota beberapa request
+// per sesi. Setelah kuota habis server membalas 428 "human_check_required"
+// (teka-teki matematika) — bukan berarti IP diblokir: sesi baru (POST /api/age)
+// langsung boleh lagi. Jadi JANGAN simpan satu cookie selamanya; minta sesi
+// segar untuk tiap fetch play URL dan ulangi sekali kalau tetap 428.
+async function freshSessionCookie(srcKey) {
   const cfg = SOURCES[srcKey];
-  const resp = await http.post(
-    `${cfg.base}/api/age`,
-    { over18: true, adult: true },
-    {
-      headers: {
-        "Content-Type": "application/json",
-        Referer: `${cfg.base}/`,
-        Accept: "application/json",
+  try {
+    const resp = await http.post(
+      `${cfg.base}/api/age`,
+      { over18: true, adult: true },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          Referer: `${cfg.base}/`,
+          Accept: "application/json",
+        },
+        validateStatus: () => true,
       },
-      validateStatus: () => true,
-    },
-  );
-  const sc = resp.headers["set-cookie"] || [];
-  const cookie = sc.map((c) => String(c).split(";")[0]).join("; ");
-  if (cookie) ageCookies[srcKey] = cookie;
-  return cookie;
+    );
+    const sc = resp.headers["set-cookie"] || [];
+    return sc.map((c) => String(c).split(";")[0]).join("; ");
+  } catch {
+    return "";
+  }
 }
 
 async function fetchPlayUrl(srcKey, slug, ep, getCache, setCache) {
@@ -267,32 +271,34 @@ async function fetchPlayUrl(srcKey, slug, ep, getCache, setCache) {
   if (cached) return cached;
 
   const url = `${cfg.base}/api/play?slug=${encodeURIComponent(slug)}&ep=${ep}&locale=id&mobile=0`;
-  const buildHeaders = async () => {
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cookie = await freshSessionCookie(srcKey);
     const headers = {
       Referer: `${cfg.base}/show/${slug}/${ep}`,
       Accept: "application/json",
     };
-    if (cfg.adult) {
-      const ck = await getAgeCookie(srcKey);
-      if (ck) headers.Cookie = ck;
-    }
-    return headers;
-  };
+    if (cookie) headers.Cookie = cookie;
 
-  let resp = await http.get(url, { headers: await buildHeaders(), validateStatus: () => true });
-  let data = resp.data;
-  if ((resp.status === 403 || resp.status === 401) && data && data.code === "age_required") {
-    delete ageCookies[srcKey];
-    resp = await http.get(url, { headers: await buildHeaders(), validateStatus: () => true });
-    data = resp.data;
+    const resp = await http.get(url, { headers, validateStatus: () => true });
+    const data = resp.data || {};
+    if (resp.status === 200 && data.url) {
+      // token CDN ~30 menit; cache 5 menit aman
+      if (setCache) setCache(cacheKey, data.url, 300);
+      return data.url;
+    }
+    const code = data.code || data.error || `HTTP ${resp.status}`;
+    const retryable =
+      resp.status === 428 ||
+      code === "human_check_required" ||
+      resp.status === 403 ||
+      code === "age_required";
+    if (!retryable || attempt === 1) {
+      throw new Error(`play API gagal: ${code}`);
+    }
+    // sesi berikutnya dibuat ulang di iterasi kedua
   }
-  if (resp.status !== 200 || !data || !data.url) {
-    const msg = (data && (data.error || data.code)) || `HTTP ${resp.status}`;
-    throw new Error(`play API gagal: ${msg}`);
-  }
-  // token CDN hanya ~30 menit, cache 5 menit aman
-  if (setCache) setCache(cacheKey, data.url, 300);
-  return data.url;
+  throw new Error("play API gagal");
 }
 
 function normalizeSlug(id) {
