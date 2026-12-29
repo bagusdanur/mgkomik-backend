@@ -444,10 +444,10 @@ function markKiryuuProxyRateLimited(base) {
 const YUUCDN_PROXY_URL =
   process.env.YUUCDN_PROXY_URL || "https://cdn.kopipaitboskuh.workers.dev";
 
-// meionovels.com dilindungi Cloudflare Managed Challenge: axios & cloudscraper
-// sama-sama kena 403 "Just a moment...". Worker proxy (dipakai modul lain) tembus,
-// jadi dijadikan strategi utama. Lihat meioFetch().
-const MEIO_BASE_URL = "https://meionovels.com";
+// Sumber "Novel" sekarang scrape web.mgnovel.id (server-rendered, tanpa
+// Cloudflare). Kontrak route /meionovels/* dipertahankan supaya frontend,
+// riwayat, dan bookmark tetap memakai source id yang sama.
+const MEIO_BASE_URL = "https://web.mgnovel.id";
 const MEIO_PROXY_URL =
   process.env.MEIO_PROXY_URL || "https://proxy.kopipaitboskuh.workers.dev/?url=";
 
@@ -714,6 +714,21 @@ async function meioFetch(url, options = {}) {
   const body = options.data;
 
   const attempts = [];
+  attempts.push({
+    label: "direct",
+    run: async (timeout) => {
+      const { data } = await axios.request({
+        url,
+        method,
+        data: body,
+        headers,
+        timeout,
+        maxRedirects: 5,
+      });
+      return data;
+    },
+  });
+
   const proxiedUrl = meioProxyUrl(url);
   if (proxiedUrl) {
     attempts.push({
@@ -730,21 +745,6 @@ async function meioFetch(url, options = {}) {
       },
     });
   }
-
-  attempts.push({
-    label: "direct",
-    run: async (timeout) => {
-      const { data } = await axios.request({
-        url,
-        method,
-        data: body,
-        headers,
-        timeout,
-        maxRedirects: 5,
-      });
-      return data;
-    },
-  });
 
   attempts.push({
     label: "cloudscraper",
@@ -3922,135 +3922,132 @@ async function scrapeMangakuChapter(fullUrl) {
 }
 
 
-async function scrapeMeionovelsList(page = 1) {
-  // Situs pindah ke app baru: /page/N sudah mati, daftar novel ada di
-  // /jelajahi?page=N. Kartu memakai <article> yang sama dengan hasil search.
-  const url =
-    page <= 1
-      ? `${MEIO_BASE_URL}/jelajahi`
-      : `${MEIO_BASE_URL}/jelajahi?page=${page}`;
+// ── Scraper web.mgnovel.id (source id tetap "meionovels") ─────────────────
+// Situs PHP server-rendered: kartu novel = <a class="novel-card" href="slug/">
+// dengan <img class="novel-cover" alt="Judul" src="uploads/covers/....">.
+function mgnAbs(value, base = MEIO_BASE_URL) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("//")) return `https:${raw}`;
+  try {
+    return new URL(raw, `${base}/`).toString();
+  } catch {
+    return raw;
+  }
+}
 
-  const data = await meioFetch(url);
-  const $ = cheerio.load(data);
+function mgnSlugFromHref(href) {
+  try {
+    const u = new URL(href, `${MEIO_BASE_URL}/`);
+    const seg = u.pathname.split("/").filter(Boolean).pop() || "";
+    if (!seg || /\.php$/.test(seg) || seg === "dashboard") return "";
+    if (u.pathname.includes("search.php") || u.pathname.includes("/dashboard")) return "";
+    return seg;
+  } catch {
+    return "";
+  }
+}
 
+function parseMgnCards($) {
   const results = [];
   const seen = new Set();
-
-  $("article a[href*='/novel/']").each((_, el) => {
+  $("a.novel-card").each((_, el) => {
     const anchor = $(el);
-    const link = String(anchor.attr("href") || "");
-    const part = link.split("/novel/")[1];
-    if (!part) return;
-
-    const slug = part.replace(/\/+$/, "").split("/")[0];
+    const href = String(anchor.attr("href") || "").trim();
+    if (!href) return;
+    const slug = mgnSlugFromHref(href);
     if (!slug || seen.has(slug)) return;
-
-    const image = anchor.find("img").first();
-    const title = String(image.attr("alt") || "")
-      .replace(/^Cover\s+/i, "")
+    const img = anchor.find("img").first();
+    const title = String(img.attr("alt") || anchor.find(".novel-title").text() || "")
       .replace(/\s+/g, " ")
       .trim();
     if (!title) return;
-
+    const stats = anchor.find(".card-stats .stat span").map((i, e) => $(e).text().trim()).get();
+    const chapterInfo = stats.length >= 2 ? stats[1] : "";
+    const typeBadge = anchor.find(".badge-type").first().text().trim();
     seen.add(slug);
     results.push({
       source: "meionovels",
       title,
       slug,
-      detail_link: `${MEIO_BASE_URL}/novel/${slug}/`,
-      image: String(image.attr("src") || "").trim(),
-      info: "",
-      chapter_terbaru: "",
+      detail_link: `${MEIO_BASE_URL}/${slug}/`,
+      image: mgnAbs(img.attr("src") || ""),
+      info: typeBadge,
+      chapter_terbaru: chapterInfo,
       chapter_slug: "",
       chapter_link: "",
     });
   });
-
   return results;
 }
 
+async function scrapeMeionovelsList(page = 1) {
+  const url = page <= 1 ? `${MEIO_BASE_URL}/` : `${MEIO_BASE_URL}/?page=${page}`;
+  const data = await meioFetch(url);
+  const $ = cheerio.load(data);
+  return parseMgnCards($);
+}
 
 async function scrapeMeionovelsDetail(url) {
   try {
     const data = await meioFetch(url);
     const $ = cheerio.load(data);
+    const slugMatch = url.match(/mgnovel\.id\/([^/]+)\/?$/);
+    const slug = slugMatch ? slugMatch[1] : "";
 
-    const title = $(".post-title h1").text().trim();
-    const image = $(".summary_image img").attr("src");
-
-    const synopsis = $("#editdescription").text().trim()
-      || $(".summary__content").text().trim();
-
-    const alternative = $(".post-content_item")
-      .filter((i, el) => $(el).find("h5").text().includes("Alternative"))
-      .find(".summary-content")
-      .text()
-      .trim();
-
-    const author = $(".author-content a")
-      .map((i, el) => $(el).text().trim())
+    const title =
+      $(".novel-title").first().text().trim() ||
+      $(".novel-title-full").first().text().trim() ||
+      ($("title").text().match(/^(.*?)\s*-\s*MGNovel/) || [])[1] ||
+      "";
+    const imageRaw =
+      $(".novel-cover-large").first().attr("src") || $(".novel-cover").first().attr("src") || "";
+    const authorRaw = $(".novel-author").first().text().replace(/^\s*by\s*/i, "").trim();
+    const type = $(".badge-type").first().text().trim();
+    const metaItems = $(".novel-meta .meta-item")
+      .map((i, e) => $(e).text().trim())
       .get();
-
-    const artist = $(".artist-content a")
-      .map((i, el) => $(el).text().trim())
-      .get();
-
-    const genres = $(".genres-content a")
-      .map((i, el) => $(el).text().trim())
-      .get();
-
-    const type = $(".post-content_item")
-      .filter((i, el) => $(el).find("h5").text().includes("Type"))
-      .find(".summary-content")
-      .text()
-      .trim();
-
-    const status = $(".post-status .summary-content").last().text().trim();
-
-    // 🔥 AMBIL SLUG DARI URL
-    const slug = url.split("/novel/")[1].replace("/", "");
-
-    // 🔥 AJAX CHAPTER REQUEST
-    let chapters = [];
-
-    try {
-      const ajaxUrl = `${MEIO_BASE_URL}/novel/${slug}/ajax/chapters/?t=1`;
-
-      const ajaxHtml = await meioFetch(ajaxUrl, {
-        method: "POST",
-        data: {},
-        headers: {
-          Referer: url,
-          "X-Requested-With": "XMLHttpRequest",
-          Accept: "*/*",
-        },
-      });
-
-      const $chap = cheerio.load(ajaxHtml);
-
-      $chap("li.wp-manga-chapter").each((i, el) => {
-        const a = $chap(el).find("a");
-
-        chapters.push({
-          title: a.text().trim(),
-          url: a.attr("href"),
-          date: $chap(el).find(".chapter-release-date i").text().trim(),
-        });
-      });
-    } catch (err) {
-      console.log("AJAX chapter error:", err.message);
+    const status = metaItems.length >= 3 ? metaItems[metaItems.length - 1] : "";
+    const genres = $(".genre-tag, .category-badge")
+      .map((i, e) => $(e).text().trim())
+      .get()
+      .filter(Boolean);
+    let synopsis = $(".novel-description p").text().trim();
+    if (!synopsis) {
+      synopsis = $(".novel-description").text().replace(/^\s*Synopsis\s*/i, "").trim();
     }
+
+    // Daftar chapter ada di halaman detail (bisa ribuan); ambil lewat regex
+    // supaya tidak perlu menelusuri seluruh DOM 4 MB.
+    const chapters = [];
+    const seen = new Set();
+    const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`href="(?:https?:\\/\\/web\\.mgnovel\\.id)?\\/${esc}\\/(\\d+)\\/"`, "g");
+    let m;
+    while ((m = re.exec(data))) {
+      const n = m[1];
+      if (seen.has(n)) continue;
+      seen.add(n);
+      chapters.push({
+        title: `Chapter ${n}`,
+        url: `${MEIO_BASE_URL}/${slug}/${n}/`,
+        date: "",
+        number: Number(n),
+      });
+    }
+    chapters.sort((a, b) => a.number - b.number);
+    for (const c of chapters) delete c.number;
 
     return {
       success: true,
       data: {
         source: "meionovels",
         title,
-        image,
+        image: mgnAbs(imageRaw),
         synopsis,
-        alternative,
-        author,
-        artist,
+        alternative: "",
+        author: authorRaw ? [authorRaw] : [],
+        artist: [],
         genres,
         type,
         status,
@@ -4058,40 +4055,52 @@ async function scrapeMeionovelsDetail(url) {
       },
     };
   } catch (err) {
-    return {
-      success: false,
-      message: err.message,
-    };
+    return { success: false, message: err.message };
   }
 }
 
 async function scrapeMeioChapter(url) {
   try {
     const data = await meioFetch(url);
-
     const $ = cheerio.load(data);
 
-    // TITLE
-    const chapterTitle = $("#chapter-heading").text().trim();
+    const chapterTitle =
+      $(".chapter-title-section h1").first().text().trim() ||
+      $(".chapter-number").first().text().trim() ||
+      $("title").text().replace(/\s*-\s*$/, "").trim();
 
-    // CLEAN CONTENT
-    $(".reading-content .chapter-warning").remove();
-    $(".reading-content script").remove();
-
-    const contentHtml = $(".reading-content").prop("innerHTML");
-    function getSlug(url) {
-      if (!url) return null;
-
-      return url
-        .replace("https://meionovels.com/novel/", "")
-        .replace(/^\/|\/$/g, ""); // hapus slash depan & belakang
+    $("#chapterContent script").remove();
+    let contentHtml = $("#chapterContent").html() || "";
+    if (!contentHtml) {
+      contentHtml = $("div.chapter-content").first().html() || "";
     }
-    // NAVIGATION
-    const prevUrl = $(".nav-previous a").attr("href");
-    const nextUrl = $(".nav-next a").attr("href");
 
-    const prevChapter = getSlug(prevUrl);
-    const nextChapter = getSlug(nextUrl);
+    const slugParam = url.replace(`${MEIO_BASE_URL}/`, "").replace(/\/+$/, "");
+    const series = slugParam.split("/")[0] || "";
+
+    const chapterSlugFromHref = (href) => {
+      if (!href) return null;
+      try {
+        const u = new URL(href, `${MEIO_BASE_URL}/`);
+        const seg = u.pathname.split("/").filter(Boolean);
+        if (seg.length < 2) return null;
+        return `${seg[0]}/${seg[1]}`;
+      } catch {
+        return null;
+      }
+    };
+    let prevChapter = null;
+    let nextChapter = null;
+    $(".chapter-nav a").each((_, el) => {
+      const a = $(el);
+      const cls = String(a.attr("class") || "");
+      if (cls.includes("chapters-btn")) return;
+      const label = a.text().trim().toLowerCase();
+      const target = chapterSlugFromHref(a.attr("href"));
+      if (!target) return;
+      if (label.includes("prev")) prevChapter = target;
+      else if (label.includes("next")) nextChapter = target;
+    });
 
     return {
       success: true,
@@ -4100,16 +4109,12 @@ async function scrapeMeioChapter(url) {
       prev: prevChapter,
       next: nextChapter,
       contentHtml,
+      series,
     };
   } catch (error) {
-    return {
-      success: false,
-      error: error.message,
-    };
+    return { success: false, error: error.message };
   }
 }
-
-
 
 
 app.get("/", (req, res) => {
@@ -5964,7 +5969,7 @@ app.get(/^\/meionovels\/chapter\/(.*)/, async (req, res) => {
 
   try {
     const result = await coalescedScrape(cacheKey, async () => {
-      const fullUrl = `${MEIO_BASE_URL}/novel/${slug}`;
+      const fullUrl = `${MEIO_BASE_URL}/${String(slug).replace(/^\/+|\/+$/g, "")}/`;
       const chapter = await scrapeMeioChapter(fullUrl);
       const series = slug.split("/")[0];
       return {
@@ -6073,37 +6078,10 @@ app.get("/meionovels/search", async (req, res) => {
       // Endpoint WordPress lama (admin-ajax.php) sudah 404 sejak situs pindah
       // ke app baru. Cari lewat halaman /search yang masih hidup, dan parsing
       // HTML-nya sekaligus memberi cover — tidak perlu fetch detail per novel.
-      const html = await meioFetch(`${MEIO_BASE_URL}/search?q=${encodeURIComponent(q)}`);
-      const $ = cheerio.load(html);
-      const results = [];
-      const seen = new Set();
-
-      $('article a[href*="/novel/"]').each((_, el) => {
-        const anchor = $(el);
-        const link = String(anchor.attr("href") || "");
-        const part = link.split("/novel/")[1];
-        if (!part) return;
-        const slug = part.replace(/\/+$/, "");
-        if (!slug || seen.has(slug)) return;
-
-        const image = anchor.find("img").first();
-        const title = String(image.attr("alt") || "")
-          .replace(/^Cover\s+/i, "")
-          .replace(/\s+/g, " ")
-          .trim();
-        if (!title) return;
-
-        seen.add(slug);
-        results.push({
-          source: "meionovels",
-          title,
-          slug,
-          detail_link: `https://meionovels.com/novel/${slug}/`,
-          image: String(image.attr("src") || "").trim(),
-        });
-      });
-
-      return { success: true, total: results.length, data: results };
+      const html = await meioFetch(`${MEIO_BASE_URL}/search.php?q=${encodeURIComponent(q)}`);
+        const $ = cheerio.load(html);
+        const results = parseMgnCards($);
+        return { success: true, total: results.length, data: results };
     });
 
     setCache(cacheKey, responseData, 600); // 10 menit
@@ -6134,7 +6112,7 @@ app.get("/meionovels/detail/:slug", async (req, res) => {
 
   try {
     const result = await coalescedScrape(cacheKey, async () => {
-      const fullUrl = `${MEIO_BASE_URL}/novel/${slug}/`;
+      const fullUrl = `${MEIO_BASE_URL}/${slug}/`;
       return scrapeMeionovelsDetail(fullUrl);
     });
 
@@ -6167,7 +6145,7 @@ app.get("/meionovels/image", async (req, res) => {
     } catch (e) {
       host = "";
     }
-    if (host !== "meionovels.com" && !host.endsWith(".meionovels.com")) {
+    if (host !== "meionovels.com" && !host.endsWith(".meionovels.com") && host !== "web.mgnovel.id") {
       return res.status(403).send("Image host not allowed");
     }
 
