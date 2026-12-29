@@ -2,6 +2,19 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 const cloudscraper = require("cloudscraper");
 
+// Logging verbose dinonaktifkan secara default (hemat CPU & I/O).
+// Set VERBOSE_SCRAPE_LOG=1 untuk mengaktifkan.
+function vlog(...args) {
+  if (process.env.VERBOSE_SCRAPE_LOG === "1") console.log(...args);
+}
+
+// Pangkas pesan error agar body HTML besar tidak ikut masuk ke log.
+function shortErrMsg(err, max = 120) {
+  const msg = String(err?.message || err || "").replace(/\s+/g, " ").trim();
+  return msg.length > max ? msg.slice(0, max) + "..." : msg;
+}
+
+
 const IKIRU_BASE_URL = "https://06.ikiru.wtf";
 const WORKER_PROXY = process.env.IKIRU_PROXY_URL || "https://proxy.akunncoc992.workers.dev/";
 
@@ -136,7 +149,7 @@ module.exports = function (app, { getCache, setCache, coalescedScrape, getImageC
             errors.push("cloudscraper:response-terlalu-kecil");
           }
         } catch (err) {
-          errors.push(`cloudscraper:${err.message}`);
+          errors.push(`cloudscraper:${err.response?.status || err.code || shortErrMsg(err)}`);
         }
       }
 
@@ -191,7 +204,7 @@ module.exports = function (app, { getCache, setCache, coalescedScrape, getImageC
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       const cloned = JSON.parse(JSON.stringify(cached));
       cloned.data.forEach(item => {
         if(item.image) item.image = toIkiruBackendImageUrl(item.image, req);
@@ -345,7 +358,7 @@ module.exports = function (app, { getCache, setCache, coalescedScrape, getImageC
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       const cloned = JSON.parse(JSON.stringify(cached));
       if (cloned.data && cloned.data.thumbnail) cloned.data.thumbnail = toIkiruBackendImageUrl(cloned.data.thumbnail, req);
       return res.json(cloned);
@@ -478,7 +491,7 @@ module.exports = function (app, { getCache, setCache, coalescedScrape, getImageC
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       const cloned = JSON.parse(JSON.stringify(cached));
       if(cloned.images) cloned.images = cloned.images.map(img => toIkiruBackendImageUrl(img, req));
       return res.json(cloned);
@@ -549,7 +562,7 @@ module.exports = function (app, { getCache, setCache, coalescedScrape, getImageC
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       const cloned = JSON.parse(JSON.stringify(cached));
       cloned.data.forEach(item => {
         if(item.image) item.image = toIkiruBackendImageUrl(item.image, req);

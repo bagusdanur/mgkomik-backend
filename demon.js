@@ -10,7 +10,7 @@ const cleanSlug = (v = "") => decodeURIComponent(String(v)).replace(/^https?:\/\
 const imageUrl = (v = "") => { const x = String(v || "").trim().replace(/&amp;/g, "&"); return !x || /^data:|^blob:/i.test(x) ? "" : /^https?:\/\//i.test(x) ? x : `${BASE}/${x.replace(/^\/+/, "")}`; };
 function headers(referer = `${BASE}/`) { return { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132 Safari/537.36", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", Referer: referer }; }
 async function fetchPage(path, referer) { const r = await axios.get(path.startsWith("http") ? path : `${BASE}${path}`, { headers: headers(referer), timeout: 25000, responseType: "text", validateStatus: s => s >= 200 && s < 300 }); return r.data; }
-const PUBLIC_API_BASE = (process.env.PUBLIC_API_BASE_URL || "https://api.ryukomik.web.id").replace(/\/+$/, "");
+const PUBLIC_API_BASE = (process.env.PUBLIC_API_BASE_URL || "https://api.ryukomik.com").replace(/\/+$/, "");
 function base() { return PUBLIC_API_BASE; }
 function proxy(v, req) { const url = imageUrl(v); return url ? `${base(req)}/demon/image?url=${encodeURIComponent(url)}` : ""; }
 function rewrite(v, req) { if (Array.isArray(v)) return v.map(x => rewrite(x, req)); if (!v || typeof v !== "object") return v; const o = {}; for (const [k, x] of Object.entries(v)) o[k] = k === "images" && Array.isArray(x) ? x.map(i => proxy(i, req)).filter(Boolean) : ["image","thumbnail","cover"].includes(k) && typeof x === "string" ? proxy(x, req) : x && typeof x === "object" ? rewrite(x, req) : x; return o; }

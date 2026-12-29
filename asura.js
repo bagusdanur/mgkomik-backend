@@ -11,6 +11,13 @@
 
 const axios = require("axios");
 
+// Logging verbose dinonaktifkan secara default (hemat CPU & I/O).
+// Set VERBOSE_SCRAPE_LOG=1 untuk mengaktifkan.
+function vlog(...args) {
+  if (process.env.VERBOSE_SCRAPE_LOG === "1") console.log(...args);
+}
+
+
 const ASURA_API_BASE = "https://api.asurascans.com/api";
 const ASURA_SITE_BASE = "https://asurascans.com";
 
@@ -370,7 +377,7 @@ module.exports = function registerAsuraRoutes(app, { getCache, setCache, coalesc
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -415,7 +422,7 @@ module.exports = function registerAsuraRoutes(app, { getCache, setCache, coalesc
     const cacheKey = `asura:detail:${slug}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -448,7 +455,7 @@ module.exports = function registerAsuraRoutes(app, { getCache, setCache, coalesc
     const cacheKey = `asura:chapter:${seriesSlug}:${chapterSlug}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -482,7 +489,7 @@ module.exports = function registerAsuraRoutes(app, { getCache, setCache, coalesc
     const cacheKey = `asura:search:${q}:p:${page}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 

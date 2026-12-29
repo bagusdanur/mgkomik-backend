@@ -11,6 +11,13 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 const https = require("https");
 
+// Logging verbose dinonaktifkan secara default (hemat CPU & I/O).
+// Set VERBOSE_SCRAPE_LOG=1 untuk mengaktifkan.
+function vlog(...args) {
+  if (process.env.VERBOSE_SCRAPE_LOG === "1") console.log(...args);
+}
+
+
 const DOUJIVA_SITE_BASE = "https://manga18.me";
 const MANGA18_HOST = "manga18.me";
 let manga18DnsCache = { addresses: [], expiresAt: 0 };
@@ -121,7 +128,7 @@ async function doujivaFetch(endpoint, options = {}) {
       const workerUrl = `${WORKER_PROXY}${WORKER_PROXY.includes("?") ? "" : "?url="}${encodeURIComponent(fullUrl)}`;
       const { data } = await axios.get(workerUrl, { timeout });
       if (typeof data === "string" && !isCloudflareChallenge(data)) {
-        console.log(`[Doujiva] ✅ Worker proxy berhasil untuk ${fullUrl}`);
+        vlog(`[Doujiva] ✅ Worker proxy berhasil untuk ${fullUrl}`);
         return data;
       }
       errors.push("worker:cloudflare-challenge");
@@ -522,7 +529,7 @@ module.exports = function registerDoujivaRoutes(app, { getCache, setCache, coale
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -570,7 +577,7 @@ module.exports = function registerDoujivaRoutes(app, { getCache, setCache, coale
     const cacheKey = `doujiva:detail:${slug}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -609,7 +616,7 @@ module.exports = function registerDoujivaRoutes(app, { getCache, setCache, coale
     const cacheKey = `doujiva:chapter:${chapterSlug}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 
@@ -643,7 +650,7 @@ module.exports = function registerDoujivaRoutes(app, { getCache, setCache, coale
     const cacheKey = `doujiva:search:${q}:p:${page}`;
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log(`⚡ [Cache Hit] ${cacheKey}`);
+      vlog(`⚡ [Cache Hit] ${cacheKey}`);
       return res.json(cached);
     }
 

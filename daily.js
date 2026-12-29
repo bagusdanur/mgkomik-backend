@@ -16,6 +16,19 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
 
+// Logging verbose dinonaktifkan secara default (hemat CPU & I/O).
+// Set VERBOSE_SCRAPE_LOG=1 untuk mengaktifkan.
+function vlog(...args) {
+  if (process.env.VERBOSE_SCRAPE_LOG === "1") console.log(...args);
+}
+
+// Pangkas pesan error agar body HTML besar tidak ikut masuk ke log.
+function shortErrMsg(err, max = 120) {
+  const msg = String(err?.message || err || "").replace(/\s+/g, " ").trim();
+  return msg.length > max ? msg.slice(0, max) + "..." : msg;
+}
+
+
 const DAILY_BASE_URL = "https://dailysuka.com";
 const WORKER_PROXY = process.env.DAILY_PROXY_URL || "https://daily.kanimenia778.workers.dev/";
 
@@ -194,7 +207,7 @@ module.exports = function (app, deps) {
             errors.push("cloudscraper:bukan-gambar-valid");
           }
         } catch (err) {
-          errors.push("cloudscraper:" + err.message);
+          errors.push("cloudscraper:" + (err.response?.status || err.code || shortErrMsg(err)));
         }
       }
 
@@ -219,7 +232,7 @@ module.exports = function (app, deps) {
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log("[Cache Hit] " + cacheKey);
+      vlog("[Cache Hit] " + cacheKey);
       const cloned = JSON.parse(JSON.stringify(cached));
       cloned.data.forEach(function (item) { if (item.image) item.image = toDailyBackendImageUrl(item.image, req); });
       return res.json(cloned);
@@ -342,7 +355,7 @@ module.exports = function (app, deps) {
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log("[Cache Hit] " + cacheKey);
+      vlog("[Cache Hit] " + cacheKey);
       const cloned = JSON.parse(JSON.stringify(cached));
       if (cloned.data && cloned.data.thumbnail) cloned.data.thumbnail = toDailyBackendImageUrl(cloned.data.thumbnail, req);
       return res.json(cloned);
@@ -446,7 +459,7 @@ module.exports = function (app, deps) {
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log("[Cache Hit] " + cacheKey);
+      vlog("[Cache Hit] " + cacheKey);
       const cloned = JSON.parse(JSON.stringify(cached));
       if (cloned.images) cloned.images = cloned.images.map(function (img) { return toDailyBackendImageUrl(img, req); });
       return res.json(cloned);
@@ -521,7 +534,7 @@ module.exports = function (app, deps) {
 
     const cached = getCache(cacheKey);
     if (cached) {
-      console.log("[Cache Hit] " + cacheKey);
+      vlog("[Cache Hit] " + cacheKey);
       const cloned = JSON.parse(JSON.stringify(cached));
       cloned.data.forEach(function (item) { if (item.image) item.image = toDailyBackendImageUrl(item.image, req); });
       return res.json(cloned);

@@ -2,7 +2,7 @@ import urllib.request
 import json
 import re
 
-url = "https://api.ryukomik.web.id/asura/detail/is-it-bad-that-the-main-character-s-a-roleplayer"
+url = "https://api.ryukomik.com/asura/detail/is-it-bad-that-the-main-character-s-a-roleplayer"
 req = urllib.request.Request(url, headers={"User-Agent": "RyukomikBot/1.0"})
 with urllib.request.urlopen(req, timeout=30) as resp:
     data = json.loads(resp.read().decode())

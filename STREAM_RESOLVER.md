@@ -40,7 +40,7 @@ filedon opsional ≈ **41% episode** kini berlabel "Ryu-lokal"; sisanya (vidhide
 Ubah URL embed player menjadi URL video langsung.
 
 ```bash
-curl "https://apiv2.ryukomik.web.id/stream/resolve?url=https://filedon.co/embed/1FoVJZjSXp"
+curl "https://apiv2.ryukomik.com/stream/resolve?url=https://filedon.co/embed/1FoVJZjSXp"
 ```
 
 Respons sukses:
@@ -49,7 +49,7 @@ Respons sukses:
   "success": true,
   "provider": "filedon",
   "url": "https://....r2.cloudflarestorage.com/filedon/.../xxx.mp4?X-Amz-Signature=...",
-  "url_proxy": "https://apiv2.ryukomik.web.id/stream/proxy/<base64url>",
+  "url_proxy": "https://apiv2.ryukomik.com/stream/proxy/<base64url>",
   "filename": "Otakudesu.io_YouSenki.S2--05_720p.mp4",
   "size": 107619245,
   "mimeType": "video/mp4",
@@ -143,7 +143,7 @@ karena proses yang sedang jalan memegang file di `.next`.
 
 | Env | Fungsi |
 |---|---|
-| `STREAM_PUBLIC_BASE` | Base URL publik untuk membentuk `url_proxy`. Contoh: `https://apiv2.ryukomik.web.id`. **Wajib di-set** kalau backend di balik nginx/tunnel, karena `Host` header sering diteruskan sebagai `127.0.0.1:3014`. |
+| `STREAM_PUBLIC_BASE` | Base URL publik untuk membentuk `url_proxy`. Contoh: `https://apiv2.ryukomik.com`. **Wajib di-set** kalau backend di balik nginx/tunnel, karena `Host` header sering diteruskan sebagai `127.0.0.1:3014`. |
 
 Modul ini memuat `.env` sendiri via `process.loadEnvFile()` karena `main.js`
 tidak memakai dotenv.

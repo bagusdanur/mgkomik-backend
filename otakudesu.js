@@ -32,7 +32,7 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
 
-const OTAKU_BASE_URL = process.env.OTAKUDESU_BASE_URL || "https://otakudesu.blog";
+const OTAKU_BASE_URL = process.env.OTAKUDESU_BASE_URL || "https://otakudesu.host";
 
 const USER_AGENTS = [
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
@@ -709,14 +709,19 @@ async function scrapeOtakuPlayers(episodeUrl, html, $) {
   const { nonceAction, playerAction } = extractOtakuNonceActions(html);
   if (!nonceAction || !playerAction) return [];
 
+  let resolvedOrigin = OTAKU_BASE_URL;
+  try {
+    resolvedOrigin = new URL(episodeUrl, OTAKU_BASE_URL).origin;
+  } catch (_) {}
+
   const jar = {};
   const client = axios.create({
     timeout: 20000,
     headers: {
       "User-Agent": randomUA(),
       "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
-      Referer: episodeUrl,
-      Origin: OTAKU_BASE_URL,
+      Referer: episodeUrl.startsWith("http") ? episodeUrl : `${resolvedOrigin}${episodeUrl}`,
+      Origin: resolvedOrigin,
     },
   });
   // Simpan & kirim cookie antar request — admin-ajax butuh sesi yang konsisten.
@@ -741,7 +746,7 @@ async function scrapeOtakuPlayers(episodeUrl, html, $) {
     return c;
   });
 
-  const ajaxUrl = `${OTAKU_BASE_URL}/wp-admin/admin-ajax.php`;
+  const ajaxUrl = `${resolvedOrigin}/wp-admin/admin-ajax.php`;
   const form = (obj) =>
     Object.entries(obj)
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
@@ -826,7 +831,8 @@ async function scrapeOtakuEpisode(slug) {
     // lewat admin-ajax.php, bukan cuma iframe pertama di HTML.
     let players = [];
     try {
-      players = await scrapeOtakuPlayers(res.config?.url || path, res.data, $);
+      const finalEpisodeUrl = res.request?.res?.responseUrl || res.config?.url || `${OTAKU_BASE_URL}${path}`;
+      players = await scrapeOtakuPlayers(finalEpisodeUrl, res.data, $);
     } catch (_) {
       players = [];
     }

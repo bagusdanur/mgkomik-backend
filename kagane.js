@@ -4,6 +4,13 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 const cloudscraper = require("cloudscraper");
 
+
+// Pangkas pesan error agar body HTML besar tidak ikut masuk ke log.
+function shortErrMsg(err, max = 120) {
+  const msg = String(err?.message || err || "").replace(/\s+/g, " ").trim();
+  return msg.length > max ? msg.slice(0, max) + "..." : msg;
+}
+
 const BASE = "https://kagane.to";
 const API_BASE = "https://kagane.to/api/v2";
 const WORKER_PROXY =
@@ -109,7 +116,7 @@ async function kaganeFetch(path, options = {}) {
       }
       return csResult;
     } catch (err) {
-      errors.push(`cloudscraper:${err.message}`);
+      errors.push(`cloudscraper:${err.response?.status || err.code || shortErrMsg(err)}`);
     }
   }
 

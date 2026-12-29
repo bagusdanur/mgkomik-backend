@@ -42,7 +42,13 @@ function cleanSlug(value = "") {
     .replace(/^\/+|\/+$/g, "")
     .replace(/^series\//i, "")
     .split(/[?#]/)[0]
-    .trim();
+    .trim()
+    // Vortex canonical slugs remove apostrophes (e.g. duke's -> dukes).
+    // Keep route/API slugs consistent with the site's /series/{slug} URLs.
+    .replace(/[\u0027\u0060\u00b4\u2018\u2019]/g, "")
+    .replace(/[^\w\-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
 }
 
 function parsePage(value) {
@@ -450,23 +456,36 @@ async function scrapeVortexDetail(slug) {
 // =====================================================
 
 async function scrapeVortexChapter(seriesSlug, chapterSlug) {
+  const rawSeries = decodeURIComponent(String(seriesSlug ?? "")).replace(/^\/+|\/+$/g, "");
   const cleanSeries = cleanSlug(seriesSlug);
   const cleanChap = clean(chapterSlug).replace(/^\/+|\/+$/g, "");
   if (!cleanSeries || !cleanChap) throw new Error("Slug chapter tidak lengkap");
 
   const url = `${BASE_SITE}/series/${encodeURIComponent(cleanSeries)}/${encodeURIComponent(cleanChap)}`;
 
-  const response = await axios.get(url, {
-    headers: vortexHeaders(`${BASE_SITE}/series/${cleanSeries}`),
-    timeout: 25000,
-  });
+  let response;
+  try {
+    response = await axios.get(url, {
+      headers: vortexHeaders(`${BASE_SITE}/series/${cleanSeries}`),
+      timeout: 25000,
+    });
+  } catch (error) {
+    // Older Vortex entries still expose the apostrophe-preserving URL.
+    if (error?.response?.status !== 404 || rawSeries === cleanSeries) throw error;
+    const legacyUrl = `${BASE_SITE}/series/${encodeURIComponent(rawSeries)}/${encodeURIComponent(cleanChap)}`;
+    response = await axios.get(legacyUrl, {
+      headers: vortexHeaders(`${BASE_SITE}/series/${rawSeries}`),
+      timeout: 25000,
+    });
+  }
 
   const $ = cheerio.load(response.data);
   const images = [];
 
   // Parse reader images
-  $("[data-reader-page-image], img[src*='storage.vortexscans.org/upload/series/'], img[src*='storage.vortexscans.org/upload/']").each(
-    (_, el) => {
+  // Avoid a compound CSS attribute selector here: some chapter HTML contains
+  // malformed attribute text which makes Cheerio throw before parsing images.
+  $("img").each((_, el) => {
       const src = $(el).attr("src") || $(el).attr("data-src") || "";
       if (
         src &&
@@ -703,7 +722,8 @@ module.exports = function registerVortexRoutes(app, { getCache, setCache, coales
 
   // ── CHAPTER ─────────────────────────────────────────
   app.get("/vortex/chapter/:seriesSlug/:chapterSlug", async (req, res) => {
-    const seriesSlug = cleanSlug(req.params.seriesSlug);
+    const rawSeriesSlug = req.params.seriesSlug;
+    const seriesSlug = cleanSlug(rawSeriesSlug);
     const chapterSlug = clean(req.params.chapterSlug).replace(/^\/+|\/+$/g, "");
     if (!seriesSlug || !chapterSlug) {
       return res.status(400).json({ success: false, message: "Slug series atau chapter tidak lengkap!" });
@@ -717,7 +737,7 @@ module.exports = function registerVortexRoutes(app, { getCache, setCache, coales
 
     try {
       const result = await coalescedScrape(cacheKey, async () => {
-        const scraped = await scrapeVortexChapter(seriesSlug, chapterSlug);
+        const scraped = await scrapeVortexChapter(rawSeriesSlug, chapterSlug);
         if (scraped.success) {
           return rewriteImages(scraped, req);
         }

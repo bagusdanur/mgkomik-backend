@@ -414,8 +414,33 @@ async function coalescedScrape(urlKey, scrapeFn) {
 // (admin-ajax tanpa parameter → balas "0"), jadi daftar chapter selalu kosong.
 // Pakai v8 langsung; masih bisa ditimpa lewat env kalau host pindah lagi.
 const KIRYUU_BASE_URL = process.env.KIRYUU_BASE_URL || "https://v8.kiryuu.to";
-const KIRYUU_PROXY_URL =
-  process.env.KIRYUU_PROXY_URL || "https://proxy.akunncoc992.workers.dev/?url=";
+const KIRYUU_PROXY_URLS = Array.from(
+  new Set(
+    [
+      process.env.KIRYUU_PROXY_URL || "https://proxy.akunncoc992.workers.dev/?url=",
+      process.env.KIRYUU_PROXY_ALT_URL || "https://proxy.kopipaitboskuh.workers.dev/?url=",
+    ].filter(Boolean)
+  )
+);
+const KIRYUU_PROXY_URL = KIRYUU_PROXY_URLS[0];
+const kiryuuProxyCooldown = new Map();
+const KIRYUU_PROXY_COOLDOWN_MS = 15 * 60 * 1000;
+
+function getOrderedKiryuuProxies() {
+  const now = Date.now();
+  const ready = [];
+  const cooled = [];
+  for (const base of KIRYUU_PROXY_URLS) {
+    const until = kiryuuProxyCooldown.get(base) || 0;
+    if (until > now) cooled.push(base);
+    else ready.push(base);
+  }
+  return ready.length ? [...ready, ...cooled] : KIRYUU_PROXY_URLS;
+}
+
+function markKiryuuProxyRateLimited(base) {
+  if (base) kiryuuProxyCooldown.set(base, Date.now() + KIRYUU_PROXY_COOLDOWN_MS);
+}
 const YUUCDN_PROXY_URL =
   process.env.YUUCDN_PROXY_URL || "https://cdn.kopipaitboskuh.workers.dev";
 
@@ -454,14 +479,19 @@ function kiryuuUrl(path = "/") {
   return path.startsWith("http") ? path : `${KIRYUU_BASE_URL}${path}`;
 }
 
-function kiryuuProxyUrl(url, referer = `${KIRYUU_BASE_URL}/`) {
-  if (!KIRYUU_PROXY_URL) return "";
-  const separator = KIRYUU_PROXY_URL.includes("?") ? "" : "?url=";
-  let target = `${KIRYUU_PROXY_URL}${separator}${encodeURIComponent(url)}`;
+function buildKiryuuProxyUrl(base, url, referer = `${KIRYUU_BASE_URL}/`) {
+  if (!base) return "";
+  const separator = base.includes("?") ? "" : "?url=";
+  let target = `${base}${separator}${encodeURIComponent(url)}`;
   if (referer) {
     target += `&referer=${encodeURIComponent(referer)}`;
   }
   return target;
+}
+
+function kiryuuProxyUrl(url, referer = `${KIRYUU_BASE_URL}/`) {
+  const active = getOrderedKiryuuProxies()[0];
+  return buildKiryuuProxyUrl(active, url, referer);
 }
 
 function toKiryuuProxyUrl(url) {
@@ -504,7 +534,7 @@ function getOriginalKiryuuImageUrl(url = "") {
 function isKiryuuImageHost(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
-    return host === "kiryuu.to" || host.endsWith(".kiryuu.to") || host === "kiryuu.org" || host.endsWith(".kiryuu.org");
+    return host === "kiryuu.to" || host.endsWith(".kiryuu.to") || host === "kiryuu.org" || host.endsWith(".kiryuu.org") || host === "kiryuu.io" || host.endsWith(".kiryuu.io") || host === "kiryuu.id" || host.endsWith(".kiryuu.id");
   } catch { return false; }
 }
 
@@ -811,19 +841,32 @@ async function kiryuuFetch(url, options = {}) {
   // menahan event loop sampai 60s (3 strategi x 20s) yang membuat CPU 100%.
   const totalBudget = options.totalTimeout || 25000;
 
-  const proxiedUrl = kiryuuProxyUrl(targetUrl);
-  if (proxiedUrl) {
+  const proxyBases = getOrderedKiryuuProxies();
+  proxyBases.forEach((base, idx) => {
+    const proxiedUrl = buildKiryuuProxyUrl(base, targetUrl, referer);
+    if (!proxiedUrl) return;
     attempts.push({
-      label: "proxy",
-      run: async () => {
-        const { data } = await axios.get(proxiedUrl, {
-          headers,
-          timeout: perAttemptTimeout,
-        });
-        return data;
+      label: idx === 0 ? "proxy" : `proxy-${idx + 1}`,
+      run: async (timeout) => {
+        try {
+          const { data } = await axios.get(proxiedUrl, {
+            headers,
+            timeout: timeout || perAttemptTimeout,
+          });
+          if (typeof data === "string" && /error code:\s*1027/i.test(data)) {
+            markKiryuuProxyRateLimited(base);
+            throw new Error("worker-quota-1027");
+          }
+          return data;
+        } catch (err) {
+          if (err?.response?.status === 429) {
+            markKiryuuProxyRateLimited(base);
+          }
+          throw err;
+        }
       },
     });
-  }
+  });
 
   attempts.push({
     label: "direct",
@@ -4134,6 +4177,8 @@ app.use("/komiku", (_req, res, next) => {
   next();
 });
 
+const komikuV2 = require("./komiku_v2");
+
 // === Route: Komiku Terbaru ===
 app.get("/komiku/terbaru", async (req, res) => {
   const cacheKey = "komiku:terbaru";
@@ -4144,7 +4189,7 @@ app.get("/komiku/terbaru", async (req, res) => {
   }
 
   try {
-    const data = await coalescedScrape(cacheKey, () => scrapeKomikuTerbaru());
+    const data = await coalescedScrape(cacheKey, () => komikuV2.scrapeKomikuTerbaru());
     if (data.length === 0) {
       return res
         .status(500)
@@ -4172,10 +4217,10 @@ app.get("/komiku/home", async (_, res) => {
     const responseData = await coalescedScrape(cacheKey, async () => {
       const [terbaru, populerManga, populerManhwa, populerManhua] =
         await Promise.all([
-          scrapeKomikuTerbaru(),
-          scrapeKomikuPopuler("Manga"),
-          scrapeKomikuPopuler("Manhwa"),
-          scrapeKomikuPopuler("Manhua"),
+          komikuV2.scrapeKomikuTerbaru(),
+          komikuV2.scrapeKomikuPopuler("Manga"),
+          komikuV2.scrapeKomikuPopuler("Manhwa"),
+          komikuV2.scrapeKomikuPopuler("Manhua"),
         ]);
 
       return {
@@ -4242,8 +4287,8 @@ app.get("/komiku/detail/:slug", async (req, res) => {
 
   try {
     const result = await coalescedScrape(cacheKey, () => {
-      const fullUrl = `https://komiku.org/manga/${slug}/`;
-      return scrapeKomikuDetail(fullUrl);
+      const fullUrl = `https://komiku.to/manga/${slug}/`;
+      return komikuV2.scrapeKomikuDetail(fullUrl);
     });
 
     if (result && result.success) {
@@ -4341,11 +4386,11 @@ app.get("/komiku/chapter/:slug", async (req, res) => {
       // tetap berakhir "gagal" walau datanya tersedia.
       const altSlug = slug.replace(/-chapter-0+(\d)/, "-chapter-$1");
 
-      const fullUrl = `https://komiku.org/${slug}/`;
-      let resData = await scrapeKomikuChapter(fullUrl);
+      const fullUrl = `https://komiku.to/${slug}/`;
+      let resData = await komikuV2.scrapeKomikuChapter(fullUrl);
 
       if (!resData?.success && altSlug !== slug) {
-        resData = await scrapeKomikuChapter(`https://komiku.org/${altSlug}/`);
+        resData = await komikuV2.scrapeKomikuChapter(`https://komiku.to/${altSlug}/`);
       }
 
       // Komiku sejak Okt 2026 dilindungi Cloudflare ("Just a moment"), jadi
@@ -4431,30 +4476,7 @@ app.get("/komiku/search", async (req, res) => {
 
   try {
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const url = `https://api.komiku.org/?post_type=manga&s=${encodeURIComponent(q)}`;
-      const data = await komikuFetch(url, { timeout: 9000 });
-
-      const $ = cheerio.load(data);
-      const results = [];
-
-      $(".bge").each((_, el) => {
-        const title = $(el).find(".kan h3").text().trim();
-        const img =
-          $(el).find(".bgei img").attr("src") ||
-          $(el).find(".bgei img").attr("data-src");
-        const link = $(el).find(".bgei a").attr("href");
-        const update = $(el).find(".kan p").text().trim();
-
-        results.push({
-          title,
-          image: img?.startsWith("http") ? img : `https://komiku.org${img}`,
-          detail_link: link?.startsWith("http")
-            ? link
-            : `https://komiku.org${link}`,
-          update,
-        });
-      });
-
+      const results = await komikuV2.scrapeKomikuSearch(q);
       return {
         success: true,
         total: results.length,
@@ -4487,7 +4509,7 @@ app.get("/komiku/list", async (req, res) => {
     }
 
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const data = await scrapeKomikuList({
+      const data = await komikuV2.scrapeKomikuList({
         page,
         huruf,
         tipe,
@@ -4524,7 +4546,7 @@ app.get("/genre/:genre", async (req, res) => {
 
   try {
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const data = await scrapeGenreKomiku(genre, currentPage);
+      const data = await komikuV2.scrapeGenreKomiku(genre, currentPage);
       return {
         genre,
         page: currentPage,
@@ -4555,7 +4577,7 @@ app.get("/komiku/pustaka", async (req, res) => {
 
   try {
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const data = await scrapeKomikuPustaka(page);
+      const data = await komikuV2.scrapeKomikuPustaka(page);
       if (!data.length) {
         return {
           success: true,
@@ -4567,7 +4589,7 @@ app.get("/komiku/pustaka", async (req, res) => {
       }
       return {
         success: true,
-        source: "api.komiku.org",
+        source: "komiku.to",
         page,
         total: data.length,
         data,
@@ -4591,7 +4613,7 @@ app.get("/komiku/filters", async (req, res) => {
 
   try {
     const responseData = await coalescedScrape(cacheKey, async () => {
-      const data = await scrapeKomikuFilters();
+      const data = await komikuV2.scrapeKomikuFilters();
       return {
         success: true,
         data,
@@ -4627,7 +4649,7 @@ app.get("/komiku/pustaka-filter", async (req, res) => {
         status,
       });
 
-      const data = await scrapeKomikuPustakaFilter({
+      const data = await komikuV2.scrapeKomikuPustakaFilter({
         orderby,
         tipe,
         genre,
@@ -4764,7 +4786,7 @@ app.get("/kiryuu/image", async (req, res) => {
       const host = parsedUrl.hostname.toLowerCase();
       if (host === "yuucdn.com" || host.endsWith(".yuucdn.com")) {
         isAllowed = true;
-      } else if (host === "kiryuu.to" || host.endsWith(".kiryuu.to") || host === "kiryuu.org" || host.endsWith(".kiryuu.org")) {
+      } else if (host === "kiryuu.to" || host.endsWith(".kiryuu.to") || host === "kiryuu.org" || host.endsWith(".kiryuu.org") || host === "kiryuu.io" || host.endsWith(".kiryuu.io") || host === "kiryuu.id" || host.endsWith(".kiryuu.id")) {
         isAllowed = true;
         isKiryuuHost = true;
       }
@@ -5379,11 +5401,27 @@ app.get("/kiryuu/search", async (req, res) => {
       if (!endpointMatch) throw new Error("Endpoint pencarian Kiryuu tidak ditemukan");
       const searchUrl = endpointMatch[1].replace(/&#0*38;|&amp;/gi, "&").replace(/^\/+/, `${KIRYUU_BASE_URL}/`);
       if (!/[?&]nonce=[^&]+/i.test(searchUrl)) throw new Error("Nonce pencarian Kiryuu tidak valid");
-      const proxySearchUrl = `${kiryuuProxyUrl(searchUrl)}&referer=${encodeURIComponent(searchPageUrl)}`;
-      const { data } = await axios.post(proxySearchUrl, new URLSearchParams({ query }).toString(), {
-        timeout: 12000,
-        headers: { ...kiryuuHeaders(searchPageUrl), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest", "HX-Request": "true" },
-      });
+      let data = null;
+      let lastSearchErr = null;
+      for (const base of getOrderedKiryuuProxies()) {
+        const proxySearchUrl = buildKiryuuProxyUrl(base, searchUrl, searchPageUrl);
+        try {
+          const resp = await axios.post(proxySearchUrl, new URLSearchParams({ query }).toString(), {
+            timeout: 12000,
+            headers: { ...kiryuuHeaders(searchPageUrl), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest", "HX-Request": "true" },
+          });
+          if (typeof resp.data === "string" && /error code:\s*1027/i.test(resp.data)) {
+            markKiryuuProxyRateLimited(base);
+            throw new Error("worker-quota-1027");
+          }
+          data = resp.data;
+          break;
+        } catch (err) {
+          if (err?.response?.status === 429) markKiryuuProxyRateLimited(base);
+          lastSearchErr = err;
+        }
+      }
+      if (data === null) throw lastSearchErr || new Error("Gagal mencari di Kiryuu");
       const $ = cheerio.load(String(data));
       const results = [];
       const seenLinks = new Set();
@@ -6206,6 +6244,8 @@ app.get("/meionovels/image", async (req, res) => {
 });
 
 require("./luvyaa")(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache });
+require("./komikstation")(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache });
+require("./rosyscans")(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache });
 require("./komikindo")(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache });
 require("./vt")(app, { getCache, setCache, coalescedScrape });
 require("./ikiru")(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache });

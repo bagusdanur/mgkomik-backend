@@ -221,11 +221,15 @@ function extractTypeFromClass(el, $) {
 
 // Image rewriting logic
 function getRequestBaseUrl(req) {
+  const host = String(req.get("host") || "").trim();
+  if (!host || /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) {
+    return (process.env.PUBLIC_API_BASE_URL || "https://api.ryukomik.com").replace(/\/+$/, "");
+  }
   const forwardedProto = req.headers["x-forwarded-proto"];
   const proto = Array.isArray(forwardedProto)
     ? forwardedProto[0]
     : String(forwardedProto || req.protocol || "http").split(",")[0].trim();
-  return `${proto}://${req.get("host")}`;
+  return `${proto}://${host}`;
 }
 
 function toBackendImageUrl(url, req) {

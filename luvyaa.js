@@ -12,7 +12,7 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 const { signImagePath } = require("./imageToken");
 
-const LUVYAA_BASE_URL = "https://v5.luvyaa.co";
+const LUVYAA_BASE_URL = "https://v7.luvyaa.co";
 
 // ===========================
 // 🛠️ HELPER FUNCTIONS
@@ -184,8 +184,8 @@ async function scrapeLuvyaaPustaka({ page = 1 } = {}) {
   try {
     const url =
       page === 1
-        ? "https://v5.luvyaa.co/"
-        : `https://v5.luvyaa.co/page/${page}/`;
+        ? `${LUVYAA_BASE_URL}/`
+        : `${LUVYAA_BASE_URL}/page/${page}/`;
 
     vlog("🌸 Luvyaa pustaka URL:", url);
 
@@ -398,29 +398,68 @@ async function scrapeLuvyaaChapter(url) {
     let prevUrl = null;
     let nextUrl = null;
 
-    const scriptTags = $("script").toArray();
-    for (const script of scriptTags) {
-      const scriptContent = $(script).html() || "";
-      if (scriptContent.includes("ts_reader.run(")) {
-        const match = scriptContent.match(/ts_reader\.run\((\{[\s\S]*?\})\);/);
-        if (match && match[1]) {
-          try {
-            const readerData = JSON.parse(match[1]);
-            if (
-              readerData.sources &&
-              readerData.sources.length > 0 &&
-              readerData.sources[0].images
-            ) {
-              images = readerData.sources[0].images;
+    // Strategi 1: Format baru v6.luvyaa.co (<div id="lv-rc" data-p="..." data-s="...">)
+    const lvRcEl = $("#lv-rc").first();
+    if (lvRcEl.length) {
+      const dataP = lvRcEl.attr("data-p") || "";
+      const dataS = lvRcEl.attr("data-s") || "";
+      if (dataP && dataS) {
+        try {
+          const raw = Buffer.from(dataP.split("").reverse().join(""), "base64");
+          const key = Buffer.from(dataS.split("").reverse().join(""), "base64");
+          if (raw.length > 0 && key.length > 0) {
+            const decoded = Buffer.allocUnsafe(raw.length);
+            for (let i = 0; i < raw.length; i++) {
+              decoded[i] = raw[i] ^ key[i % key.length] ^ ((i * 31) & 255);
+            }
+            const readerData = JSON.parse(decoded.toString("utf8"));
+            if (Array.isArray(readerData.sources)) {
+              const chosen = readerData.sources.find((src) => Array.isArray(src.images) && src.images.length > 0);
+              if (chosen) images = chosen.images;
             }
             prevUrl = readerData.prevUrl || null;
             nextUrl = readerData.nextUrl || null;
-          } catch (parseErr) {
-            console.warn("⚠️ Gagal parse ts_reader JSON:", parseErr.message);
           }
+        } catch (decodeErr) {
+          console.warn("⚠️ Gagal decode #lv-rc JSON:", decodeErr.message);
         }
-        break;
       }
+    }
+
+    // Strategi 2: Fallback format lama ts_reader.run({...})
+    if (images.length === 0) {
+      const scriptTags = $("script").toArray();
+      for (const script of scriptTags) {
+        const scriptContent = $(script).html() || "";
+        if (scriptContent.includes("ts_reader.run(")) {
+          const match = scriptContent.match(/ts_reader\.run\((\{[\s\S]*?\})\);/);
+          if (match && match[1]) {
+            try {
+              const readerData = JSON.parse(match[1]);
+              if (Array.isArray(readerData.sources)) {
+                const chosen = readerData.sources.find((src) => Array.isArray(src.images) && src.images.length > 0);
+                if (chosen) images = chosen.images;
+              }
+              prevUrl = prevUrl || readerData.prevUrl || null;
+              nextUrl = nextUrl || readerData.nextUrl || null;
+            } catch (parseErr) {
+              console.warn("⚠️ Gagal parse ts_reader JSON:", parseErr.message);
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    // Strategi 3: Fallback DOM #readerarea img
+    if (images.length === 0) {
+      $("#readerarea img").each((_, img) => {
+        const src = $(img).attr("data-src") || $(img).attr("data-lazy-src") || $(img).attr("src") || "";
+        const clean = src.trim();
+        if (/^https?:\/\//i.test(clean) && !/loading|spinner|logo|icon/i.test(clean)) {
+          images.push(clean);
+        }
+      });
     }
 
     const cleanNavLink = (link) => {
@@ -784,7 +823,7 @@ module.exports = function registerLuvyaaRoutes(app, { getCache, setCache, coales
 
         return {
           success: true,
-          source: "v5.luvyaa.co",
+          source: "v7.luvyaa.co",
           page,
           total: result.data.length,
           meta: result.meta,
@@ -854,10 +893,15 @@ module.exports = function registerLuvyaaRoutes(app, { getCache, setCache, coales
         return scraped;
       });
 
-      if (result && result.success) {
+      if (result && result.success && Array.isArray(result.images) && result.images.length > 0) {
         setCache(cacheKey, result, 7200);
+        return res.json(result);
       }
-      res.json(result);
+      res.set("Cache-Control", "no-store");
+      return res.status(503).json({
+        success: false,
+        message: (result && result.message) || "Gambar chapter Luvyaa tidak ditemukan",
+      });
     } catch (err) {
       res.json({ success: false, message: err.message });
     }

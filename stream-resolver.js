@@ -557,7 +557,7 @@ module.exports.registerRoutes = function registerRoutes(app, deps = {}) {
       try {
         const info = await resolveStream(embedUrl, userAgent);
         if (!info || !info.success || !info.url) return;
-        const base = PUBLIC_BASE || "https://apiv2.ryukomik.web.id";
+        const base = PUBLIC_BASE || "https://apiv2.ryukomik.com";
         if (info.megaToken) {
           info.url_proxy = `${base}/stream/mega/${info.megaToken}`;
         } else {

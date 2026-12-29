@@ -3,8 +3,10 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
 
-const EVA_BASE = "https://evascans.org";
+const EVA_BASE = "https://evascans.net";
 const EVA_IMAGE_HOSTS = new Set([
+  "evascans.net",
+  "www.evascans.net",
   "evascans.org",
   "www.evascans.org",
   "i0.wp.com",
@@ -135,37 +137,74 @@ function parseChapterLink($, element, seriesSlug) {
   };
 }
 
+// Ekstrak angka halaman dari link pagination /series/page/N/ atau ?paged=N.
+function pageFromHref(href = "") {
+  const m = String(href).match(/\/page\/(\d+)/) || String(href).match(/[?&]paged?=(\d+)/);
+  return m ? Number.parseInt(m[1], 10) : NaN;
+}
+
+// ── Kartu series ──
+// Markup Eva Scans (theme "violet", basis Madara/Themesia):
+//   .bsx > a[href*="/series/"]  (cover img + .tt judul)
+//          .imptdt .status i    (status: Ongoing/Completed)
+//          .adds .epxs          (chapter terbaru) + .epxdate (waktu)
+//          .numscore            (rating)
 function parseCards(html, page = 1) {
   const $ = cheerio.load(html);
   const data = [];
-  $(".manga-card-v").each((_, element) => {
+  // Kartu di slider (#violet-*-slider) tidak punya info chapter; daftar utama
+  // (#manga-posts) punya .adds .epxs. Prioritas #manga-posts agar tidak
+  // keburu terisi versi slider yang informasinya kosong.
+  const scope = $("#manga-posts").length ? $("#manga-posts") : $("body");
+  scope.find(".bsx").each((_, element) => {
     const card = $(element);
-    let anchor = card.find(".card-v-title a").first();
-    if (!anchor.length) anchor = card.find("a[href*='/series/']").first();
-    const slug = slugFromHref(anchor.attr("href"));
-    const title = text(anchor.text(), text(card.find("img").attr("alt")));
+    const anchor = card.find("a[href*='/series/']").first();
+    const href = anchor.attr("href") || "";
+    const slugMatch = href.match(/\/series\/([^/]+)\//);
+    if (!slugMatch) return;
+    const slug = slugMatch[1];
+    const title = text(card.find(".tt").first().text(), anchor.attr("title"));
     if (!slug || !title) return;
-    const chapters = unique(
-      card.find(".v-ch-row a,a[href*='-chapter-']").map((__, link) => parseChapterLink($, link, slug)).get(),
-      "slug"
+    if (data.some((item) => item.slug === slug)) return;
+
+    const img = card.find("img").first();
+    const status = text(
+      card.find(".imptdt .status i, .status i").first().text(),
+      "Unknown"
     );
-    const latest = chapters[0] || {};
-    const oldest = chapters[chapters.length - 1] || {};
+    // Di halaman /series/ & hasil pencarian, chapter sengaja di-comment
+    // (<!-- <div class="epxs">Chapter 41</div> -->) sehingga tidak masuk DOM.
+    // Ambil dari komentar HTML agar info chapter tetap terisi.
+    let latest = text(card.find(".adds .epxs, .epxs").first().text());
+    let date = text(card.find(".adds .epxdate, .epxdate").first().text());
+    if (!latest) {
+      const commented = (card.html() || "").match(
+        /<!--\s*<div class="epxs">([^<]*)<\/div>/
+      );
+      if (commented) latest = commented[1].trim();
+    }
+    const rating = text(card.find(".numscore").first().text());
+
     data.push({
       source: "evascan",
       title,
       slug,
-      image: normalizeImage(card.find("img").first().attr("data-src") || card.find("img").first().attr("src")),
+      image: normalizeImage(img.attr("src") || img.attr("data-src") || img.attr("data-lazy-src")),
       detail_link: `${EVA_BASE}/series/${slug}/`,
-      description: "",
-      type_genre: text(card.find(".v-type,.manga-type").first().text(), "comic").toLowerCase(),
-      info: text(card.find(".v-status").first().text(), latest.time || "Updated"),
-      chapter_awal: oldest.title || "",
-      chapter_terbaru: latest.title || "",
-      chapters,
+      description: text(card.find(".tt").first().attr("title")),
+      type_genre: status.toLowerCase(),
+      info: date || latest || "Updated",
+      rating,
+      chapter_awal: "",
+      chapter_terbaru: latest,
+      chapters: [],
     });
   });
-  const pageNumbers = $(".page-numbers").map((_, e) => Number.parseInt($(e).text(), 10)).get().filter(Number.isFinite);
+
+  const pageNumbers = $("a.page-numbers, link[rel='next']")
+    .map((_, e) => pageFromHref($(e).attr("href") || ""))
+    .get()
+    .filter(Number.isFinite);
   const totalPages = Math.max(page, ...pageNumbers, page);
   return {
     success: true,
@@ -173,94 +212,150 @@ function parseCards(html, page = 1) {
       currentPage: page,
       totalPages,
       totalItems: data.length,
-      hasNextPage: Boolean($("a.next.page-numbers,a.page-numbers.next").length),
+      hasNextPage:
+        $("link[rel='next']").length > 0 ||
+        $("a.next.page-numbers, a.page-numbers.next").length > 0 ||
+        pageNumbers.some((n) => n > page),
     },
     data: unique(data, "slug"),
   };
 }
 
+// ── Detail series ──
+// Metadata ada di blok .imptdt: <h1>LABEL</h1> <i>NILAI</i>.
+// Daftar chapter ada di #chapterlist > ul > li (link ke -chapter-N).
 function parseDetail(html, slug) {
   const $ = cheerio.load(html);
-  const title = text($("h1,.series-title-main").first().text());
+  const title = text($("h1").first().text());
   if (!title) throw new Error("Struktur detail Eva Scans tidak dikenali");
+
   const stats = {};
-  $(".stat-v-box").each((_, element) => {
+  $(".imptdt").each((_, element) => {
     const box = $(element);
-    stats[text(box.find(".stat-v-label").text()).toLowerCase()] = text(box.find(".stat-v-value").text());
+    const label = text(box.find("h1").first().text()).toLowerCase();
+    const value = text(box.find("i").first().text());
+    if (label && value) stats[label] = value;
   });
-  const chapters = unique(
-    $(".chbox a.chlink,.chbox > a,a[href*='-chapter-']")
-      .map((_, element) => parseChapterLink($, element, slug))
-      .get(),
-    "slug"
-  ).filter((chapter) => chapter.slug.includes("-chapter-"));
+
+  const chapters = [];
+  $("#chapterlist li").each((_, li) => {
+    const link = $(li).find("a").first();
+    const href = link.attr("href") || "";
+    const numMatch = href.match(/-chapter-([0-9]+(?:\.[0-9]+)?)/i);
+    if (!numMatch) return;
+    const rawTitle = text($(li).find(".chapternum").text(), `Chapter ${numMatch[1]}`);
+    chapters.push({
+      title: rawTitle.replace(/\s+/g, " ").trim(),
+      slug: chapterSlugFromHref(href),
+      link: href,
+      date: text($(li).find(".chapterdate").text()),
+      locked: Boolean($(li).find(".fa-lock,[class*='lock']").length),
+      _num: Number.parseFloat(numMatch[1]),
+    });
+  });
+  // Urutan markup bisa naik/turun; urutkan sendiri (terbesar = terbaru).
+  chapters.sort((a, b) => b._num - a._num);
+  const seen = new Set();
+  const ordered = chapters.filter((c) => {
+    if (!c.slug || seen.has(c.slug)) return false;
+    seen.add(c.slug);
+    delete c._num;
+    return true;
+  });
+
+  const genres = [];
+  $('a[href*="/genres/"]').each((_, e) => {
+    const g = text($(e).text());
+    if (g && !genres.includes(g)) genres.push(g);
+  });
+
   const synopsis = text(
-    $(".series-synopsis-content,.synopsis-content,.series-synopsis,.entry-content").first().text(),
+    $('[itemprop="description"]').first().text(),
     text($("meta[name='description']").attr("content"))
   );
-  const genres = $(".gen-tag,a[href*='genre']").map((_, e) => text($(e).text())).get().filter((v, i, a) => v && a.indexOf(v) === i);
+
   return {
     success: true,
     data: {
       title,
-      thumbnail: normalizeImage($(".series-poster-premium img,.poster-box img,.wp-post-image").first().attr("src")),
+      thumbnail: normalizeImage($("img.wp-post-image").first().attr("src")),
       type: stats.type || "comic",
       status: stats.status || "Unknown",
-      Pengarang: text($(".author-content,.series-author").first().text(), "-"),
+      Pengarang: stats.author || "-",
       Umur: "-",
-      Konsep: "-",
-      artist: text($(".artist-content,.series-artist").first().text(), "-"),
+      Konsep: stats.released || stats.serialization || "-",
+      artist: stats.artist || "-",
       genres,
       synopsis: synopsis || "Tidak ada sinopsis.",
       info: stats.views || "",
-      total_chapter: chapters.length,
-      chapters,
+      total_chapter: ordered.length,
+      chapters: ordered,
     },
   };
 }
 
+// ── Halaman baca chapter ──
+// Gambar disimpan di dalam `ts_reader.run({...})` sebagai JSON (masih dipakai).
 function parseChapter(html, seriesSlug, chapterSlug) {
   const $ = cheerio.load(html);
+  const match = html.match(/ts_reader\.run\((\{[\s\S]*?\})\);/);
+  if (!match) throw new Error("Data gambar chapter Eva Scans tidak ditemukan");
+
+  let readerData;
+  try {
+    readerData = JSON.parse(match[1]);
+  } catch (err) {
+    throw new Error("Gagal parse ts_reader Eva Scans");
+  }
+
   const images = unique(
-    $(".legendary-page img,.page-wrapper img,.reader-content img")
-      .map((_, element) => ({
-        url: normalizeImage($(element).attr("data-src") || $(element).attr("data-lazy-src") || $(element).attr("src")),
-      }))
-      .get()
-      .filter((item) => item.url && !/logo|avatar|placeholder/i.test(item.url)),
+    ((readerData.sources && readerData.sources[0] && readerData.sources[0].images) || [])
+      .map((url) => ({ url: normalizeImage(url) }))
+      .filter((item) => item.url && !/logo|avatar|placeholder|readerarea\.svg/i.test(item.url)),
     "url"
   ).map((item) => item.url);
+
   if (!images.length) throw new Error("Gambar chapter Eva Scans tidak ditemukan");
-  // The visible next button on EvaScan may point to a site-wide release.
-  // Derive navigation only from the chapter menu of the current series.
-  const seriesPrefix = `${seriesSlug}-chapter-`.toLowerCase();
-  const chapterLinks = [...new Set(
-    $(".dropdown-list a.dropdown-item,.chapter-grid a.ch-grid-item")
-      .map((_, element) => chapterSlugFromHref($(element).attr("href")))
-      .get()
-      .filter((slug) => slug.toLowerCase().startsWith(seriesPrefix))
-  )];
-  const chapterNumber = (slug) => {
-    const match = slug.match(/-chapter-([0-9]+(?:\.[0-9]+)?)(?:-|$)/i);
-    return match ? Number(match[1]) : Number.NaN;
-  };
-  const currentNumber = chapterNumber(chapterSlug);
-  const numbered = chapterLinks
-    .map((slug) => ({ slug, number: chapterNumber(slug) }))
-    .filter((item) => Number.isFinite(item.number));
-  const prev = Number.isFinite(currentNumber)
-    ? numbered.filter((item) => item.number < currentNumber).sort((a, b) => b.number - a.number)[0]?.slug || null
-    : null;
-  const next = Number.isFinite(currentNumber)
-    ? numbered.filter((item) => item.number > currentNumber).sort((a, b) => a.number - b.number)[0]?.slug || null
-    : null;
-  const heading = text($("h1,.reader-title").first().text(), text($("title").text()));
-  const match = heading.match(/Chapter\s+[\d.]+/i);
+
+  // Navigasi dari data reader; fallback ke slug series bila kosong.
+  const navSlug = (url) => (url ? chapterSlugFromHref(url) : null);
+  let prev = navSlug(readerData.prevUrl);
+  let next = navSlug(readerData.nextUrl);
+
+  // Fallback: hitung dari daftar chapter di halaman (bila ts_reader tidak lengkap).
+  if (!prev || !next) {
+    const seriesPrefix = `${seriesSlug}-chapter-`.toLowerCase();
+    const links = [
+      ...new Set(
+        $('a[href*="-chapter-"]')
+          .map((_, element) => chapterSlugFromHref($(element).attr("href")))
+          .get()
+          .filter((s) => s.toLowerCase().startsWith(seriesPrefix))
+      ),
+    ];
+    const number = (s) => {
+      const m = s.match(/-chapter-([0-9]+(?:\.[0-9]+)?)(?:-|$)/i);
+      return m ? Number(m[1]) : NaN;
+    };
+    const current = number(chapterSlug);
+    const numbered = links.map((s) => ({ s, n: number(s) })).filter((i) => Number.isFinite(i.n));
+    if (Number.isFinite(current)) {
+      if (!prev) {
+        prev = numbered.filter((i) => i.n < current).sort((a, b) => b.n - a.n)[0]?.s || null;
+      }
+      if (!next) {
+        next = numbered.filter((i) => i.n > current).sort((a, b) => a.n - b.n)[0]?.s || null;
+      }
+    }
+  }
+
+  const heading = text($("h1").first().text(), text($("title").text()));
+  const numMatch = heading.match(/Chapter\s+[\d.]+/i);
   return {
     success: true,
     mangaId: seriesSlug,
     chapterSlug,
-    currentChapter: match ? match[0] : chapterSlug,
+    currentChapter: numMatch ? numMatch[0] : chapterSlug,
     prev,
     next,
     back_to_detail: seriesSlug,
@@ -271,9 +366,10 @@ function parseChapter(html, seriesSlug, chapterSlug) {
 
 async function scrapePustaka(page = 1, sort = "latest") {
   const params = new URLSearchParams();
-  if (page > 1) params.set("page", String(page));
   if (sort) params.set("order", sort === "latest" ? "update" : sort);
-  const html = await evaFetch(`/series/${params.size ? `?${params}` : ""}`);
+  // Pagination memakai path: /series/page/N/
+  const path = page > 1 ? `/series/page/${page}/` : "/series/";
+  const html = await evaFetch(`${path}${params.size ? `?${params}` : ""}`);
   const result = parseCards(html, page);
   if (!result.data.length) throw new Error("Data komik Eva Scans kosong");
   return result;
@@ -283,15 +379,20 @@ async function scrapeSearch(query, page = 1) {
   const params = new URLSearchParams({ s: query });
   if (page > 1) params.set("paged", String(page));
   const parsed = parseCards(await evaFetch(`/?${params}`), page);
-  return { success: true, query, meta: parsed.meta, data: parsed.data.map((item) => ({
-    title: item.title,
-    image: item.image,
-    detail_link: item.detail_link,
-    type_genre: item.type_genre,
-    update: item.chapter_terbaru,
-    rating: "0",
-    slug: item.slug,
-  })) };
+  return {
+    success: true,
+    query,
+    meta: parsed.meta,
+    data: parsed.data.map((item) => ({
+      title: item.title,
+      image: item.image,
+      detail_link: item.detail_link,
+      type_genre: item.type_genre,
+      update: item.chapter_terbaru,
+      rating: item.rating || "0",
+      slug: item.slug,
+    })),
+  };
 }
 
 async function scrapeDetail(slug) {
@@ -305,7 +406,6 @@ async function scrapeChapter(seriesSlug, chapterSlug) {
     chapterSlug
   );
 }
-
 module.exports = function registerEvaScan(app, { getCache, setCache, coalescedScrape, getImageCache, setImageCache }) {
   app.get("/evascan/image", async (req, res) => {
     if (!req.query.url) return res.status(400).send("No URL provided");
