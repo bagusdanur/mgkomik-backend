@@ -42,6 +42,15 @@ function absUrl(value) {
   return `${BASE}${s.startsWith("/") ? "" : "/"}${s}`;
 }
 
+function posterUrl(cover, id) {
+  const cleanId = String(id || "").replace(/\D/g, "");
+  const raw = String(cover || "").trim();
+  if (cleanId && (!raw || raw.startsWith("/poster/") || raw.includes("dramadev.my.id/poster/"))) {
+    return `${publicBase()}/dracin/pinedrama/poster/${encodeURIComponent(cleanId)}`;
+  }
+  return absUrl(raw);
+}
+
 function normalizeItem(it) {
   const id = String(it?.id || "").trim();
   const title = String(it?.title || "").trim();
@@ -51,7 +60,7 @@ function normalizeItem(it) {
     id,
     slug: id,
     title,
-    thumbnail: absUrl(it.cover),
+    thumbnail: posterUrl(it.cover, id),
     episode: episodeCount,
     latestEpisode: episodeCount,
     rating: null,
@@ -172,7 +181,7 @@ module.exports = function registerDracinPineRoutes(app, { getCache, setCache }) 
             n,
             title: String(e.title || `Episode ${n}`).trim(),
             synopsis: "",
-            thumbnail: absUrl(meta.cover || ""),
+            thumbnail: posterUrl(meta.cover, id),
             video: `${base}/dracin/pinedrama/video?id=${encodeURIComponent(id)}&ep=${encodeURIComponent(epCode)}&n=${n}`,
             subtitles: [],
           };
@@ -187,7 +196,7 @@ module.exports = function registerDracinPineRoutes(app, { getCache, setCache }) 
           slug: id,
           title: String(meta.title || `Drama #${id}`).trim(),
           synopsis: String(meta.synopsis || meta.desc || "").trim(),
-          thumbnail: absUrl(meta.cover || ""),
+          thumbnail: posterUrl(meta.cover, id),
           status: "Ongoing",
           totalEpisodes: episodes.length,
           availableEpisodes: episodes.length,
@@ -205,6 +214,34 @@ module.exports = function registerDracinPineRoutes(app, { getCache, setCache }) 
         success: false,
         message: "Gagal memuat detail Dracin saat ini.",
       });
+    }
+  });
+
+
+  // ── POSTER PROXY (bypass CORP: same-origin dari dramadev.my.id, edge-cache 7 hari) ──
+  app.get("/dracin/pinedrama/poster/:id", async (req, res) => {
+    const id = String(req.params.id || "").replace(/\D/g, "");
+    if (!id) return res.status(400).send("ID tidak valid");
+
+    try {
+      const upstream = await axios.get(`${BASE}/poster/${SOURCE_NAME}/${encodeURIComponent(id)}`, {
+        headers: { "User-Agent": UA, Referer: `${BASE}/`, Accept: "image/avif,image/webp,image/*,*/*" },
+        responseType: "arraybuffer",
+        timeout: 15000,
+        validateStatus: () => true,
+      });
+      if (upstream.status !== 200 || !upstream.data || upstream.data.length < 100) {
+        return res.status(404).send("Poster tidak ditemukan");
+      }
+      res.status(200);
+      res.set("Content-Type", String(upstream.headers["content-type"] || "image/webp"));
+      res.set("Cross-Origin-Resource-Policy", "cross-origin");
+      res.set("Access-Control-Allow-Origin", "*");
+      res.set("Cache-Control", "public, max-age=604800, immutable");
+      return res.send(Buffer.from(upstream.data));
+    } catch (err) {
+      console.error("[Dracin Pine Poster] Error:", id, err.message);
+      return res.status(502).send("Gagal mengambil poster");
     }
   });
 
