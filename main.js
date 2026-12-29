@@ -2821,6 +2821,8 @@ require("./otakudesu")(app, { getCache, setCache });
 // DRACIN ROUTES (sumber: huangguodrama.ai/id/library/ — drama pendek AI Sub Indo)
 require("./dracin")(app, { getCache, setCache, getRequestBaseUrl });
 // DRACIN source baru: guo.watch ("guo") & huang.guo.xxx ("huang") — kontrak sama
+// (pinedrama didaftarkan lebih dulu karena route-nya literal /dracin/pinedrama/*)
+require("./dracin-pine")(app, { getCache, setCache });
 require("./dracin-guo")(app, { getCache, setCache });
 
 // ─────────────────────────────────────────────────────────────────────────────
