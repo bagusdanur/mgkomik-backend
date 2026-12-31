@@ -24,12 +24,21 @@ const IMAGE_HOSTS = new Set([
 // jadi hanya diterima kalau segmen pertama path-nya host asal yang kita kenal
 // (mis. i0.wp.com/rosyscans.com/wp-content/...).
 const PHOTON_HOST_RE = /^i[0-3]\.wp\.com$/;
+function isKnownRosyHost(host) {
+  if (!host) return false;
+  if (IMAGE_HOSTS.has(host)) return true;
+  return (
+    host === "rosyscans.online" || host.endsWith(".rosyscans.online") ||
+    host === "rosyscans.com" || host.endsWith(".rosyscans.com") ||
+    host === "rosyscans.id" || host.endsWith(".rosyscans.id")
+  );
+}
 function isAllowedImageUrl(parsed) {
   const host = parsed.hostname.toLowerCase();
-  if (IMAGE_HOSTS.has(host)) return true;
+  if (isKnownRosyHost(host)) return true;
   if (PHOTON_HOST_RE.test(host)) {
     const origin = (parsed.pathname.split("/")[1] || "").toLowerCase();
-    return IMAGE_HOSTS.has(origin);
+    return isKnownRosyHost(origin);
   }
   return false;
 }
@@ -529,7 +538,7 @@ function dePhoton(url) {
     const segments = parsed.pathname.split("/").filter(Boolean);
     if (segments.length < 2) return url;
     const origin = segments[0].toLowerCase();
-    if (!IMAGE_HOSTS.has(origin)) return url;
+    if (!isKnownRosyHost(origin)) return url;
     return `https://${origin}/${segments.slice(1).join("/")}`;
   } catch {
     return url;
