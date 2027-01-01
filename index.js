@@ -5770,6 +5770,68 @@ app.get(["/sekte/image", "/sektedoujin/image"], async (req, res) => {
     .send("Gagal mengambil gambar Sekte: " + (lastErr?.message || "unknown error"));
 });
 
+const AVATAR_ALLOWED_HOSTS = new Set([
+  "i.ibb.co",
+  "ibb.co",
+  "lh3.googleusercontent.com",
+  "cdn.discordapp.com",
+  "media.discordapp.net",
+  "i.imgur.com",
+  "images.unsplash.com",
+]);
+
+function isAllowedAvatarImageUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    return AVATAR_ALLOWED_HOSTS.has(host) || host.endsWith(".googleusercontent.com") || host.endsWith(".ibb.co");
+  } catch {
+    return false;
+  }
+}
+
+app.get("/avatar/image", async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!isAllowedAvatarImageUrl(rawUrl)) {
+    return res.status(400).send("URL avatar tidak diizinkan");
+  }
+  try {
+    const response = await axios.get(rawUrl, {
+      responseType: "stream",
+      timeout: 15000,
+      maxRedirects: 5,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        Accept: "image/webp,image/jpeg,image/png,image/gif,*/*;q=0.8",
+      },
+    });
+    const contentType = String(response.headers["content-type"] || "");
+    if (response.status >= 200 && response.status < 300 && contentType.startsWith("image/")) {
+      const outHeaders = {
+        "Content-Type": contentType,
+        "Cache-Control": "public, max-age=604800, s-maxage=604800",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (response.headers["content-length"]) {
+        outHeaders["Content-Length"] = response.headers["content-length"];
+      }
+      res.set(outHeaders);
+      res.on("close", () => response.data.destroy?.());
+      response.data.on("error", () => res.destroy?.());
+      response.data.pipe(res);
+      return;
+    }
+    response.data.destroy?.();
+    return res.status(502).send("Upstream bukan gambar");
+  } catch (err) {
+    const status = err?.response?.status;
+    return res.status(status === 404 ? 404 : 502).send("Gagal mengambil gambar avatar");
+  }
+});
+
 app.get("/doujindesu/detail/:slug", async (req, res) => {
   const { slug } = req.params;
   if (!slug) {
