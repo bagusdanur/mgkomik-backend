@@ -5676,6 +5676,100 @@ app.get([/^\/sekte\/chapter\/(.+)/, /^\/sektedoujin\/chapter\/(.+)/], async (req
   }
 });
 
+
+const SEKTE_ALLOWED_IMAGE_EXACT_HOSTS = new Set([
+  "sektedoujin.cc",
+  "sektedoujin.com",
+  "cdnasu.xyz",
+  "wibulep.xyz",
+  "cdnkomikindo.xyz",
+  "cdnime.xyz",
+  "cdnfgo.xyz",
+  "cdn.komikindo.info",
+  "uqni.net",
+]);
+
+function isAllowedSekteImageUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (SEKTE_ALLOWED_IMAGE_EXACT_HOSTS.has(host)) return true;
+    return (
+      host.endsWith(".sektedoujin.cc") ||
+      host.endsWith(".sektedoujin.com") ||
+      host.endsWith(".uqni.net") ||
+      host.endsWith(".komikindo.info")
+    );
+  } catch {
+    return false;
+  }
+}
+
+app.get(["/sekte/image", "/sektedoujin/image"], async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!isAllowedSekteImageUrl(rawUrl)) {
+    return res.status(400).send("URL gambar Sekte tidak valid");
+  }
+
+  const headers = {
+    "User-Agent":
+      "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+    Referer: "https://sektedoujin.cc/",
+    Accept: "image/webp,image/jpeg,image/png,*/*;q=0.8",
+  };
+
+  const candidates = [rawUrl];
+  for (const worker of [SEKTE_PROXY_URL, SEKTE_PROXY_ALT_URL]) {
+    if (worker) {
+      const sep = worker.includes("?") ? "" : "?url=";
+      candidates.push(
+        `${worker}${sep}${encodeURIComponent(rawUrl)}&referer=${encodeURIComponent("https://sektedoujin.cc/")}`,
+      );
+    }
+  }
+
+  let lastErr = null;
+  for (const targetUrl of candidates) {
+    try {
+      const response = await axios.get(targetUrl, {
+        responseType: "stream",
+        timeout: 20000,
+        maxRedirects: 5,
+        headers,
+      });
+
+      const contentType = String(response.headers["content-type"] || "");
+      if (response.status >= 200 && response.status < 300 && contentType.startsWith("image/")) {
+        const outHeaders = {
+          "Content-Type": contentType,
+          "Cache-Control": "public, max-age=2592000, s-maxage=2592000",
+        };
+        if (response.headers["content-length"]) {
+          outHeaders["Content-Length"] = response.headers["content-length"];
+        }
+        res.set(outHeaders);
+        res.on("close", () => response.data.destroy?.());
+        response.data.on("error", () => res.destroy?.());
+        response.data.pipe(res);
+        return;
+      }
+
+      response.data.destroy?.();
+      lastErr = new Error(`Unexpected response ${response.status} (${contentType || "unknown"})`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const status = lastErr?.response?.status;
+  return res
+    .status(status === 404 ? 404 : 502)
+    .send("Gagal mengambil gambar Sekte: " + (lastErr?.message || "unknown error"));
+});
+
 app.get("/doujindesu/detail/:slug", async (req, res) => {
   const { slug } = req.params;
   if (!slug) {
